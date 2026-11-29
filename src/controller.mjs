@@ -9,8 +9,8 @@
  * Two credentials are kept strictly apart:
  *
  *   - `runtime.accessToken` — control-RPC bearer for this plugin's own sidecar.
- *     It is owned by `native-runtime.mjs` / `croli-client.mjs` and never reaches
- *     a model request, a model descriptor, or a status payload.
+ *     Only legacy lifecycle fixtures supply it; it never reaches a model
+ *     request, a model descriptor, or a status payload.
  *   - `pool.apiKey` — authorises *model* requests. It lives only in the
  *     in-memory `poolKeys` map and is read per request through the adapter's
  *     `resolveApiKey`.
@@ -24,6 +24,8 @@
  *
  * @module dsh-croli-connect/controller
  */
+
+import { isModelId } from './model-preferences.mjs'
 
 /** The provider route that owns the first serviceable pool entry. */
 export const PROVIDER_ROUTE = 'croli'
@@ -44,8 +46,51 @@ const SAFE_SIGNAL_PATTERN = /^SIG[A-Z0-9]{1,12}$/u
 const SAFE_LOG_NAME_PATTERN = /^[A-Za-z0-9._-]{1,64}\.log$/u
 
 /** Local conservative model budgets; configurable, never called upstream specs. */
-export const DEFAULT_CONTEXT_WINDOW = 131_072
-export const DEFAULT_MAX_TOKENS = 8_192
+export const DEFAULT_CONTEXT_WINDOW = 1_048_576
+export const DEFAULT_MAX_TOKENS = 131_072
+
+/**
+ * Pool model ids that must not be advertised, because the upstream has no channel
+ * for them.
+ *
+ * `grok-4.6` is listed by the pool but every request answers
+ * `503 No available channel for model grok-4.6 under group default` — confirmed
+ * both by this plugin's own live requests and by the independent
+ * `MYCF711/magpie-croli` implementation, which deliberately excludes it from its
+ * core set for the same reason. Advertising it only produces a failed turn.
+ *
+ * Keep this list tiny and evidence-backed: it hides a model from the selector, so
+ * an entry that turns out to work would silently remove a usable model.
+ */
+export const UNAVAILABLE_MODELS = Object.freeze(['grok-4.6'])
+
+/**
+ * Per-model output ceilings, measured against this relay by an independent
+ * implementation (`MYCF711/magpie-croli`, `docs/internals.md`): it reports the
+ * upstream catalog's real output limits rather than one shared guess.
+ *
+ * A model absent from this map falls back to the configured budget.
+ */
+export const MODEL_OUTPUT_LIMITS = Object.freeze({
+  'DeepSeek-V4.1-Flash': 384_000,
+  'gpt-5.6-sol': 128_000,
+  'gpt-5.6-luna': 128_000,
+  'gpt-6.1-sol': 128_000,
+  'claude-opus-5.5': 128_000,
+  'claude-sonnet-5': 128_000,
+  'gemini-4-argon': 128_000,
+})
+
+/**
+ * Models the Croli relay serves over the OpenAI Responses protocol.
+ *
+ * Empty on purpose. `grok-4.6` was briefly routed here on the strength of the
+ * first-party client's Grok backend selector, but a real request over
+ * `/responses` still returned 503, so that inference did not hold for the free
+ * pool. Routing it as Chat Completions is the state that matches every other
+ * model in this pool until a Responses request is actually observed to succeed.
+ */
+export const RESPONSES_MODELS = Object.freeze([])
 
 /** Reduce a diagnostic to a boring machine token, or null. */
 export function safeToken(value) {
@@ -87,6 +132,11 @@ export function modelCapabilities(modelId) {
       compat: { forceAdaptiveThinking: true, supportsTemperature: false },
     }
   }
+  // No model is claimed to use the Responses protocol right now: routing Grok
+  // there was tried against the live relay and still answered 503.
+  if (RESPONSES_MODELS.includes(modelId)) {
+    return { api: 'openai-responses', reasoning: false }
+  }
   if (modelId === 'gpt-5.6-sol' || modelId === 'gpt-5.6-luna') {
     thinkingLevelMap.off = 'none'
   } else if (modelId === 'DeepSeek-V4.1-Flash') {
@@ -112,7 +162,7 @@ export function modelCapabilities(modelId) {
  * `croli` route, later ones get `croli-<id>`, because one pi-ai route resolves
  * exactly one credential.
  *
- * @param {readonly object[]} entries sanitised pool entries from `croli-client`
+ * @param {readonly object[]} entries validated pool entries from the session
  * @param {{ contextWindow: number, maxTokens: number }} budgets local budgets
  * @returns {{ routes: { route: string, entry: object, models: object[] }[] }}
  */
@@ -138,19 +188,37 @@ export function buildRoutes(entries, budgets) {
     if (used.has(route)) continue
     used.add(route)
 
-    const models = entry.models.map(modelId => ({
-      id: modelId,
-      name: modelId,
-      api: 'openai-completions',
-      provider: route,
-      // Anthropic's SDK adds /v1/messages itself; Chat Completions keeps /v1.
-      baseUrl: modelId === 'claude-opus-5.5' ? entry.endpoint.replace(/\/v1\/?$/u, '') : entry.endpoint,
-      input: ['text'],
-      ...modelCapabilities(modelId),
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: budgets.contextWindow,
-      maxTokens: budgets.maxTokens,
-    }))
+    const models = entry.models
+      // A model the upstream cannot serve is not advertised: selecting it only
+      // produces a failed turn with no useful explanation.
+      .filter(modelId => !UNAVAILABLE_MODELS.includes(modelId))
+      .map(modelId => {
+        const capabilities = modelCapabilities(modelId)
+        const usesResponses = RESPONSES_MODELS.includes(modelId)
+        const usesMessages = capabilities.api === 'anthropic-messages'
+        // Each model gets the output ceiling measured for it. The configured budget
+        // is a *floor for models with no measurement*, not a cap on a measured
+        // model: capping there would make the map pointless for DeepSeek, whose
+        // measured output is larger than the shared default.
+        const measured = MODEL_OUTPUT_LIMITS[modelId]
+        const maxTokens = measured === undefined ? budgets.maxTokens : measured
+        return {
+          id: modelId,
+          name: modelId,
+          api: capabilities.api ?? (usesResponses ? 'openai-responses' : 'openai-completions'),
+          provider: route,
+          // Only the Anthropic SDK appends its own `/v1/messages`; the Responses SDK
+          // appends `/responses` and Chat Completions keeps the `/v1` endpoint as is.
+          baseUrl: usesMessages ? entry.endpoint.replace(/\/v1\/?$/u, '') : entry.endpoint,
+          input: ['text', 'image'],
+          ...capabilities,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: budgets.contextWindow,
+          maxTokens,
+        }
+      })
+    // A route whose every model was filtered out contributes nothing.
+    if (models.length === 0) continue
     routes.push({ route, entry, models })
   }
   return { routes }
@@ -291,6 +359,59 @@ export function createCroliController(options) {
   let client = null
   let directEnabled = false
   let directGeneration = 0
+  let poolEntries = []
+  let catalog = []
+  let disabledModels = new Set()
+  const emptyAccount = () => ({ balance: null, trial: null, checkinTasks: [], updatedAt: null, error: null, checkinError: null })
+  let accountSnapshot = emptyAccount()
+
+  function account() {
+    return { ...accountSnapshot, trial: accountSnapshot.trial ? { ...accountSnapshot.trial } : null,
+      checkinTasks: accountSnapshot.checkinTasks.map(task => ({ ...task })) }
+  }
+
+  /**
+   * Read balance and check-in tasks in one go.
+   *
+   * The two reads are independent: a usable balance must not be thrown away
+   * because the task list could not be parsed (the pair was once written as one
+   * all-or-nothing result, so one bad task entry reported the whole account as
+   * unusable). Each part keeps its own error, and only a total failure throws.
+   */
+  async function refreshAccountInfo() {
+    if (!options.accountClient) throw Object.assign(new Error('not ready'), { code: 'not_ready' })
+    const generation = directGeneration
+    const [balance, tasks] = await Promise.allSettled([
+      Promise.resolve().then(() => options.accountClient.getBalance()),
+      Promise.resolve().then(() => options.accountClient.getCheckinTasks()),
+    ])
+    if (disposed || directGeneration !== generation) throw Object.assign(new Error('runtime changed'), { code: 'runtime_changed' })
+    const balanceCode = balance.status === 'rejected' ? errorCodeOf(balance.reason) : null
+    const tasksCode = tasks.status === 'rejected' ? errorCodeOf(tasks.reason) : null
+    accountSnapshot = {
+      balance: balance.status === 'fulfilled' ? balance.value.balance : null,
+      trial: balance.status === 'fulfilled' ? balance.value.trial : null,
+      checkinTasks: tasks.status === 'fulfilled' ? tasks.value.tasks : [],
+      updatedAt: balance.status === 'fulfilled' || tasks.status === 'fulfilled' ? new Date().toISOString() : null,
+      error: balanceCode,
+      checkinError: tasksCode,
+    }
+    // Only a refresh that produced nothing is an action failure; a partial result
+    // is returned as success and the card reports the half that failed.
+    if (balance.status === 'rejected' && tasks.status === 'rejected') {
+      throw Object.assign(new Error('account refresh failed'), { code: balanceCode })
+    }
+    return account()
+  }
+
+  function loadModelPreferences() {
+    if (options.modelPreferences) disabledModels = new Set(options.modelPreferences.disabled())
+  }
+
+  function models() {
+    const rows = catalog.map(model => ({ ...model, input: [...model.input], enabled: !disabledModels.has(model.id) }))
+    return { models: rows, enabledCount: rows.filter(model => model.enabled).length, totalCount: rows.length }
+  }
 
   const adapter = options.adapterFactory({ profiles: () => profiles, resolveApiKey: async route => resolvePoolKey(route) })
   const registration = llm.registerAdapter([PROVIDER_ROUTE], adapter)
@@ -338,12 +459,20 @@ export function createCroliController(options) {
 
   /** Rebuild routes from the pool; `replace` is atomic in the LLM registry. */
   function applyPool(entries) {
+    loadModelPreferences()
     const { routes } = buildRoutes(entries, settings.budgets)
+    poolEntries = entries
+    catalog = routes.flatMap(({ route, models }) => models.map(model => ({
+      id: model.id, name: model.name, provider: route,
+      contextWindow: model.contextWindow, maxTokens: model.maxTokens,
+      input: [...model.input], reasoning: model.reasoning === true, localBudgets: true,
+    })))
     poolKeys.clear()
     const next = new Map()
     const routeNames = []
-    for (const { route, entry, models } of routes) {
-      poolKeys.set(route, entry.apiKey)
+    for (const { route, entry, models: allModels } of routes) {
+      const models = allModels.filter(model => !disabledModels.has(model.id))
+      if (models.length > 0) poolKeys.set(route, entry.apiKey)
       next.set(route, {
         ...llm.buildProfile(route, models, resolvePoolKey),
         piProvider: llm.buildProvider(route, models, resolvePoolKey),
@@ -371,6 +500,8 @@ export function createCroliController(options) {
    */
   function clearPool() {
     poolKeys.clear()
+    poolEntries = []
+    catalog = []
     try {
       profiles = new Map([[PROVIDER_ROUTE, llm.buildProfile(PROVIDER_ROUTE, [], resolvePoolKey)]])
     } catch (error) {
@@ -403,6 +534,7 @@ export function createCroliController(options) {
       auth = emptyAuth()
       directEnabled = false
       directGeneration += 1
+      accountSnapshot = emptyAccount()
       clearPool()
       try {
         try { await authClient?.cancelLogin() }
@@ -437,6 +569,7 @@ export function createCroliController(options) {
     async checkAuth() {
       if (authClient) {
         const next = await authClient.authStatus()
+        if (disposed) throw Object.assign(new Error('runtime changed'), { code: 'runtime_changed' })
         auth = { configured: next.configured === true, pending: next.pending === true, authenticated: next.authenticated === true }
         lastError = safeToken(next.error)
         return {}
@@ -456,7 +589,41 @@ export function createCroliController(options) {
       if (typeof registerDevice !== 'function') throw Object.assign(new Error('not ready'), { code: 'not_ready' })
       return registerDevice()
     },
+    async refreshAccount() {
+      return { account: await refreshAccountInfo() }
+    },
+    async checkIn(body) {
+      if (!options.accountClient) throw Object.assign(new Error('not ready'), { code: 'not_ready' })
+      const generation = directGeneration
+      const result = await options.accountClient.checkIn(body?.taskId)
+      if (!disposed && generation === directGeneration) {
+        accountSnapshot.checkinTasks = accountSnapshot.checkinTasks.map(task => task.id === body.taskId
+          ? { ...task, checkedIn: true, available: false, progress: task.target } : task)
+        try { await refreshAccountInfo() } catch (error) {
+          if (!disposed && generation === directGeneration) accountSnapshot.error = errorCodeOf(error)
+        }
+      }
+      // A completed POST stays successful even if the following read fails.
+      return { creditsAwarded: result.creditsAwarded, account: account() }
+    },
+    async setModel(body) {
+      if (!isModelId(body?.modelId) || typeof body.enabled !== 'boolean') {
+        throw Object.assign(new Error('invalid model choice'), { code: 'invalid_model' })
+      }
+      if (!catalog.some(model => model.id === body.modelId)) {
+        throw Object.assign(new Error('unknown model'), { code: 'unknown_model' })
+      }
+      loadModelPreferences()
+      const next = new Set(disabledModels)
+      if (body.enabled) next.delete(body.modelId)
+      else next.add(body.modelId)
+      await options.modelPreferences?.saveDisabled([...next])
+      disabledModels = next
+      applyPool(poolEntries)
+      return models()
+    },
     async refreshModels() {
+      loadModelPreferences()
       if (!authClient) {
         ensureNative()
         if (!isProcessReady()) throw Object.assign(new Error('not running'), { code: 'not_running' })
@@ -530,6 +697,54 @@ export function createCroliController(options) {
   }
 
   /**
+   * Startup recovery, mirroring the other connectors in this profile.
+   *
+   * Reads the already stored login (the session store renews it when due) and,
+   * only when it is confirmed signed in, publishes the pool. It deliberately does
+   * NOT go through `run()`: that would hold the single-flight slot, so the user's
+   * first click during startup would answer `busy`, and a first-run machine with
+   * no device file would leave `lastError` set before the user did anything.
+   *
+   * Never starts a browser flow, never registers a device, never writes a
+   * credential. A failure is silent: the card keeps its explicit buttons.
+   *
+   * @returns {Promise<{ restored: boolean, code?: string }>}
+   */
+  async function restore() {
+    if (disposed || !authClient || !modelSource) return { restored: false }
+    // Take the same single-flight slot as a user action. `modelSource.refresh()`
+    // has its own guard and answers `busy` by clearing the pool, so two concurrent
+    // refreshes would be destructive. A click during the first seconds of startup
+    // therefore answers `busy` instead, which is honest and harmless.
+    if (inFlight !== null) return { restored: false, code: 'busy' }
+    inFlight = 'restore'
+    const generation = directGeneration
+    try {
+      const next = await authClient.authStatus()
+      if (disposed || generation !== directGeneration) return { restored: false }
+      auth = { configured: next.configured === true, pending: false, authenticated: next.authenticated === true }
+      // Not signed in, or the account could not be confirmed: nothing to restore.
+      if (auth.authenticated !== true) return { restored: false, code: safeToken(next.error) ?? 'not_signed_in' }
+      const entries = await modelSource.refresh()
+      if (disposed || generation !== directGeneration) {
+        await modelSource.close().catch(() => undefined)
+        return { restored: false, code: 'runtime_changed' }
+      }
+      applyPool(entries)
+      directEnabled = true
+      return { restored: true }
+    } catch (error) {
+      // A first-run machine has no device file yet, and registering one is an
+      // explicit user action: report the code and let the card offer the buttons.
+      const code = errorCodeOf(error)
+      logger?.debug?.(`dsh-croli-connect: startup restore skipped: ${code}`)
+      return { restored: false, code }
+    } finally {
+      if (inFlight === 'restore') inFlight = null
+    }
+  }
+
+  /**
    * Release everything this controller owns.
    *
    * Keys are revoked and models cleared **before** the native shutdown, and the
@@ -540,6 +755,7 @@ export function createCroliController(options) {
     disposed = true
     directEnabled = false
     directGeneration += 1
+    accountSnapshot = emptyAccount()
     const native = runtime
     runtime = null
     client = null
@@ -554,12 +770,17 @@ export function createCroliController(options) {
     }
   }
 
-  return { status, run, dispose, clearPool, applyPool, release: () => registration() }
+  return { status, models, account, run, restore, dispose, clearPool, applyPool, release: () => registration() }
 }
 
 /** Route table: path → { method, action?, body? }. `status` is read-only. */
 export const ROUTES = Object.freeze({
   status: { path: `${API_PREFIX}/status`, method: 'GET' },
+  models: { path: `${API_PREFIX}/models`, method: 'GET', read: 'models' },
+  account: { path: `${API_PREFIX}/account`, method: 'GET', read: 'account' },
+  refreshAccount: { path: `${API_PREFIX}/refresh-account`, method: 'POST', action: 'refreshAccount' },
+  checkIn: { path: `${API_PREFIX}/check-in`, method: 'POST', action: 'checkIn', body: true },
+  setModel: { path: `${API_PREFIX}/set-model`, method: 'POST', action: 'setModel', body: true },
   start: { path: `${API_PREFIX}/start`, method: 'POST', action: 'start' },
   stop: { path: `${API_PREFIX}/stop`, method: 'POST', action: 'stop' },
   login: { path: `${API_PREFIX}/login`, method: 'POST', action: 'login', body: true },
@@ -605,7 +826,10 @@ export async function handleManagementRequest(controller, request) {
   const method = (request.method ?? 'GET').toUpperCase()
   if (method !== route.method) return { status: 405, payload: { ok: false, error: 'method_not_allowed' } }
 
-  if (route.action === undefined) return { status: 200, payload: controller.status() }
+  if (route.action === undefined) {
+    const payload = route.read === 'models' ? controller.models() : route.read === 'account' ? controller.account() : controller.status()
+    return { status: 200, payload }
+  }
 
   const body = route.body === true ? request.body ?? {} : {}
   const result = await controller.run(route.action, body)

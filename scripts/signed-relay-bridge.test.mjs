@@ -235,33 +235,141 @@ test('native Claude messages preserve thinking signatures and tool results under
   }
 })
 
-test('native messages refuse wrong protocols and image blocks without an upstream attempt', async () => {
+test('native messages refuse wrong protocols and malformed image blocks without an upstream attempt', async () => {
   const { fetch: transport, calls } = sseTransport()
   const bridge = await createSignedRelayBridge({
     key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: ['claude-opus-5.5', PLAIN_MODEL] }, fetch: transport,
   })
   const base = { model: 'claude-opus-5.5', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] }
-  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'fixture' } }
+  const badImage = { type: 'image', source: { type: 'base64', media_type: 'text/html', data: 'fixture' } }
   try {
     const cases = [
       ['/chat/completions', base, 400],
       ['/messages', { ...base, model: PLAIN_MODEL }, 400],
       ['/messages?other=true', base, 404],
-      ['/messages', { ...base, messages: [{ role: 'user', content: [image] }] }, 400],
-      ['/messages', { ...base, messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: [image] }] }] }, 400],
-      ['/messages', { ...base, system: [image] }, 400],
+      // A malformed image source is still refused; a valid one is forwarded now.
+      ['/messages', { ...base, messages: [{ role: 'user', content: [badImage] }] }, 400],
+      ['/messages', { ...base, messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: [badImage] }] }] }, 400],
+      ['/messages', { ...base, system: [badImage] }, 400],
     ]
     for (const [suffix, body, status] of cases) {
-      const response = await fetch(`${bridge.endpoint}${suffix}`, {
+      const response = await globalThis.fetch(`${bridge.endpoint}${suffix}`, {
         method: 'POST', headers: { authorization: `Bearer ${bridge.apiKey}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
       })
       assert.equal(response.status, status)
       await response.text()
     }
-    const denied = await fetch(`${bridge.endpoint}/messages`, { method: 'POST', body: JSON.stringify(base) })
+    const denied = await globalThis.fetch(`${bridge.endpoint}/messages`, { method: 'POST', body: JSON.stringify(base) })
     assert.equal(denied.status, 403)
     await denied.text()
     assert.equal(calls.length, 0)
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('native messages forward a well-formed base64 image block', async () => {
+  const { fetch: transport, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: ['claude-opus-5.5'] }, fetch: transport,
+  })
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUg==' } }
+  const body = {
+    model: 'claude-opus-5.5', max_tokens: 64, stream: true,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'what is this?' }, image] }],
+  }
+  try {
+    const response = await globalThis.fetch(`${bridge.endpoint}/messages`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bridge.apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    assert.equal(response.status, 200)
+    await response.text()
+    assert.equal(calls.length, 1)
+    const sent = JSON.parse(calls[0].body)
+    assert.deepEqual(sent.messages[0].content, body.messages[0].content, 'the image block survives verbatim')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('Grok falls back to Chat Completions until a Responses request is proven to work', async () => {
+  const { fetch, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: ['grok-4.6'] }, fetch,
+  })
+  const body = { model: 'grok-4.6', messages: [{ role: 'user', content: 'hi' }], max_tokens: 4096 }
+  try {
+    // Routing Grok to /responses was tried against the live relay and still
+    // answered 503, so it is back on the path every other pool model uses.
+    const ok = await post(bridge.endpoint, bridge.apiKey, body)
+    assert.equal(ok.status, 200)
+    await ok.text()
+    assert.equal(calls.length, 1)
+    assert.ok(calls[0].url.endsWith('/v1/chat/completions'))
+
+    const wrong = await globalThis.fetch(`${bridge.endpoint}/responses`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bridge.apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    assert.equal(wrong.status, 400, 'the Responses path is not used by any model now')
+    await wrong.text()
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('an image content part is forwarded instead of rejected', async () => {
+  const { fetch, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=='
+  try {
+    const response = await post(bridge.endpoint, bridge.apiKey, {
+      model: PLAIN_MODEL,
+      messages: [{
+        role: 'user',
+        content: [{ type: 'text', text: 'what is this?' }, { type: 'image_url', image_url: { url: dataUrl } }],
+      }],
+      stream: true,
+    })
+    assert.equal(response.status, 200, 'the bridge now carries image parts')
+    await response.text()
+    assert.equal(calls.length, 1)
+    const sent = JSON.parse(calls[0].body)
+    assert.deepEqual(sent.messages[0].content, [
+      { type: 'text', text: 'what is this?' },
+      { type: 'image_url', image_url: { url: dataUrl } },
+    ], 'the image part survives verbatim')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a malformed image part is still refused before any upstream call', async () => {
+  const { fetch, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    for (const part of [
+      { type: 'image_url', image_url: { url: 'javascript:alert(1)' } },
+      { type: 'image_url', image_url: { url: 'data:text/html;base64,AAAA' } },
+      { type: 'image_url' },
+      { type: 'tool_use', id: 'x', name: 't', input: {} },
+    ]) {
+      const response = await post(bridge.endpoint, bridge.apiKey, {
+        model: PLAIN_MODEL,
+        messages: [{ role: 'user', content: [part] }],
+        stream: true,
+      })
+      assert.equal(response.status, 400, JSON.stringify(part))
+      await response.text()
+    }
+    assert.equal(calls.length, 0, 'nothing reached upstream')
   } finally {
     await bridge.close()
   }

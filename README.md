@@ -3,17 +3,19 @@
 把 Croli 的模型服务接进 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的私有 DSH 插件：
 纯 JavaScript 实现浏览器授权、设备签名、服务池查询和会话续期，**不启动、不依赖、也不打包任何 Croli 原生程序**。
 
-> 状态（2026-11-29）：当前纯 JS 版本已真实完成浏览器 PKCE 首次登录、私有令牌轮换保存、服务池查询和 `gpt-6.1-sol` 生成。最终联合验收通过正式 `PrivateSessionStore`、`DirectSession` 与生产适配器：有文本、正常 `stop`，输入 190 / 输出 5 token，仅一次聊天；停用后旧入口不可访问，重建后再次取到 8 个模型。前后 Croli/Croli-server 进程数均为 0，结束已关闭测试入口并停用连接。含思考档位适配的完整本地回归 112/112 通过（思考档位尚未真实逐档验收）。自然到期后的长期无人值守运行仍未实测。
+> 状态（2026-11-29）：纯 JS 版本已真实完成浏览器 PKCE 首次登录、私有令牌轮换保存、服务池查询与生成，并通过正式 `PrivateSessionStore`、`DirectSession` 与生产适配器验收。启动时自动恢复已保存登录并重建模型池（重启实测有效）。图片输入已用 `DeepSeek-V4.1-Flash` 真实请求验证通过（HTTP 200，模型正确识别测试图颜色）。`grok-4.6` 因上游无可用渠道（`503 No available channel`）已从目录中剔除，不再展示。完整本地回归 151/151 通过。自然到期后的长期无人值守运行仍未实测。
 
 ## 它做什么
 
 | 部分 | 行为 |
 |---|---|
 | LLM provider route `croli` | 复用宿主已有的 `PiAiAdapter`；GPT/DeepSeek 用 `openai-completions`，Claude 5.5 用 `anthropic-messages`，无新增依赖 |
-| 模型列表 | 只来自服务池真实返回的 model id；池没取到就一个模型都不注册 |
+| 模型列表 | 只来自服务池真实返回的 model id，再剔除已确证无可服务渠道的 id；支持刷新与单模型启用/禁用，选择保存在私有 `models.json`；禁用项不进入 DSH 模型目录 |
+| 图片输入 | 模型声明 `text + image`；签名桥转发 `image_url`（base64 / https）与原生 `image` block，畸形图片仍在签名前拒绝 |
+| 积分与签到 | 复用私有会话查询余额、试用额度和签到任务；只在用户点击后查询或签到，不自动领取、不重试 |
 | 登录 | 浏览器 PKCE：本地随机端口监听 `/callback`，授权码换令牌后写入私有 `auth.json` |
 | 本机管理路由 | `/api/croli-connect/*`，只服务 loopback，浏览器卡片调用 |
-| 管理卡片 | 插件页 `plugins.bundle.config` 槽里一张卡片：连接 / 认证 / 模型数量 |
+| 管理界面 | 插件配置卡片与 Connect Hub 的 Croli 标签页共用管理面板（模型表）；选中 Croli 模型时，输入框右侧图标可打开积分与签到弹窗 |
 
 ## 首次使用
 
@@ -23,14 +25,18 @@
 4. 点 **刷新模型**，取到服务池里的真实模型列表。
 5. 在 DSH 的模型选择里选 `Croli / gpt-6.1-sol` 开始对话。该模型已在当前纯 JS 生产适配器上真实生成成功；浏览器中手动选模型后的点击流程未直接观察。
 
-**启用连接 只是一个纯开关**：启动时默认未启用；它不启动进程、不联网。点登录或刷新模型也会顺带把它打开，所以单独点它不是必需的。
+**之后每次启动 DSH 都不需要再点任何按钮**：插件加载时会自动用已保存的登录检查会话（临近到期会顺带续期），确认已登录就直接重建模型池并广播模型目录，等于替你完成了「检查认证状态 + 刷新模型」。首次安装、尚未登录、尚未注册设备时不会自动做任何事，也**不会**替你授权或注册——这三点仍然只需要人在卡片上点一次。
+
+自动恢复失败时只写插件自己的 debug 日志，不会把宿主状态标成错误，卡片上的按钮照常可用。需要彻底关闭这次启动自动恢复，可在配置里设 `restoreOnStart: false`。
+
+**纯 JS 版本没有“启用/停用连接”按钮**：登录与刷新模型会直接建立连接，模型目录是否可用由模型块说明。Host 端仍保留 `/start`、`/stop` 两条路由供脚本与回归使用，但它们不再是必须的用户步骤。
 
 安装：本包是 `private` 的本地目录，不发布到任何 registry。用 DSH 已有的 GUI 本地目录安装（插件页 / 官方 plugin manager）即可，不需要任何命令行。
 
 ## 不做的事
 
 - **没有专用 agent 工具**：agent 没有 `croli_*` 工具，不会主动启用、授权、注册或取池。但这**不是**阻止本机程序调用管理路由的技术机制——任何本机进程都能 `POST /api/croli-connect/*`。技术上生效的只有 **loopback 限定 + 同源判定 + 方法校验 + `busy` 单飞**；"每个动作都由人在卡片上点击"是**使用约定**，不是访问控制。
-- **不自动启用、不自动授权、不自动注册设备、不自动取池**：卡片挂载时只 `GET` 一次本插件缓存的状态。
+- **不自动授权、不自动注册设备、不自动签到**：插件加载时只用已保存的登录检查会话并在已登录时重建模型池（见「首次使用」），不会打开浏览器、不会登记新设备、不会领取积分。页面挂载时仅 `GET` 本插件缓存的状态、模型与账户信息，不因此请求 Croli 远端。
 - **不注册占位模型**：没有真实 model id 就是零模型，`modelReady` 保持 `false`。
 - **不写 DSH 配置或 credentials**：池密钥只在本插件内存里。
 - **没有退出登录按钮**，也不自动注销账户。
@@ -46,6 +52,7 @@
 | `direct-device.json` | 本插件自己的设备身份与私钥 PEM，注册成功后 `registered: true` |
 | `auth-session.lock` / `auth-session.pending` | 续期的独占锁与"结果未确认"标记 |
 | `direct-device.register.lock` | 设备注册的独占锁 |
+| `models.json` | 非秘密的模型禁用清单；刷新与重新启动后保留，不写入 profile 配置 |
 
 Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.croli.net`；`croli_free_device_proxy` 只是池选择器，始终不能作为远端 Bearer。
 
@@ -56,6 +63,12 @@ Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.cr
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/status` | 本插件缓存状态，不触发任何网络调用 |
+| GET | `/models` | 完整模型列表和启用状态，不含池凭据或入口 URL；已确证无可服务渠道的 id 不在其中 |
+| POST | `/set-model` | `{modelId,enabled}`；先保存选择，再更新 DSH 模型目录，不发模型请求 |
+| GET | `/account` | 缓存的积分与签到状态；尚未查询的余额为 `null`，不补零 |
+| POST | `/refresh-account` | 查询 Croli 余额与当前签到任务；允许自动续期，不发聊天 |
+| POST | `/check-in` | `{taskId}`；先确认当前任务确为可用签到，再至多提交一次；领取成功后的刷新失败不伪报领取失败 |
+| GET | `/icon` | 提供包内原 PNG 图标，不访问客户端安装目录 |
 | POST | `/start` | 启用连接（纯开关，不启动进程、不联网） |
 | POST | `/stop` | 停用连接，撤销签名入口与全部模型凭据 |
 | POST | `/login` | 开始浏览器 PKCE 授权，body 只能是 `{locale}`；返回一次性 `authorizationUrl` |
@@ -79,6 +92,15 @@ Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.cr
 
 `authorizationUrl` 只出现在 `/login` 的一次性回复里：不写 console、不写 storage、不进 `status`；卡片也不 `window.open`（避免异步弹窗被拦截），只显示一个由用户自己点击的链接。
 
+## 积分与签到
+
+积分和签到使用 Croli 第一方 0.0.19 前端中确认的接口：`GET /credits/v1/account/balance`、`GET /credits/v1/ops/home` 和 `POST /credits/v1/ops/checkin`（`{taskId}`），共用本插件的私有会话，不需要启动或读取已安装的客户端。
+
+- 未查询的余额显示为未查询；没有返回真实余额时不会伪造为零。
+- 只列出服务器返回的签到任务；提交前再次确认当前任务可用，未知、已完成或不可领取的任务不会提交。
+- 签到至多发送一次，不自动重试。签到已经成功但后续查询失败时，保留成功结果并单独提示刷新失败。
+- 以上接口已做静态源码核对和本地 fixture 测试，本轮没有读取真实凭证、查询真实余额或执行真实签到，线上接受度仍待验证。
+
 ## 配置
 
 `cordis.patch.yml` 里 `llm-croli` 那一行的 `config`：
@@ -87,25 +109,41 @@ Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.cr
 |---|---|---|
 | `dataDir` | `$DSH_HOME/croli-connect/data` | 登录、设备与锁文件所在目录 |
 | `streamIdleTimeoutMs` | `120000` | 一次模型流的最长空闲 |
-| `contextWindowBudget` | `131122` | **本地保守容量元数据，不是上游规格**（不构成请求上限） |
-| `maxTokensBudget` | `8192` | **本地请求硬上限**：每次模型请求的输出 token 都不超过它 |
+| `contextWindowBudget` | `1048576` | 上下文容量元数据（1M），用于窗口展示与压缩判断；**不构成请求上限** |
+| `maxTokensBudget` | `131072` | 无实测数据的模型的输出上限（128K）；有实测值的模型按各自上限，见下表 |
+| `restoreOnStart` | `true` | 启动时用已保存登录自动重建模型池；首次运行或回归测试可设 `false` |
+
+### 每个模型的输出上限
+
+输出上限按模型分别设置，取自独立实现 [`MYCF711/magpie-croli`](https://github.com/MYCF711/magpie-croli) 的实测（`docs/internals.md`），不是同一个猜测值：
+
+| 模型 | 上下文 | 最大输出 |
+|---|---:|---:|
+| `DeepSeek-V4.1-Flash` | 1,048,576 | **384,000** |
+| `gpt-5.6-sol` / `gpt-5.6-luna` / `gpt-6.1-sol` | 1,048,576 | 128,000 |
+| `claude-opus-5.5` / `claude-sonnet-5` | 1,048,576 | 128,000 |
+| `gemini-4-argon` | 1,048,576 | 128,000 |
+
+`maxTokensBudget` 只作为**没有实测值的模型的兜底**，不会压掉上表里更大的实测值。签名桥自身有一个不低于所有实测值的通用上限，避免在这一层把大模型卡回去。
+
+这些数值来自第三方实测与上游文档交叉核对，本次**没有**用真实请求压测到 384K。
 
 ### 容量元数据 ≠ 请求硬上限
 
 - `contextWindowBudget` 只写进模型描述（`Model.contextWindow`），用于窗口展示与压缩判断，**不限制任何请求**。
-- `maxTokensBudget` 做两件事：
+- 输出上限做两件事：
   1. 按模型填进 profile 的 `configuredMaxTokens`，成为**默认值**（调用方没指定 `maxTokens` 时用它）；
-  2. 由 `CappedPiAiAdapter`（`PiAiAdapter` 的生产子类）在**最终 stream options** 上收敛，成为**硬上限**——调用方显式给更大值也会被压回来。
+  2. 由 `CappedPiAiAdapter`（`PiAiAdapter` 的生产子类）在**最终 stream options** 上按模型收敛，成为**硬上限**——调用方显式给更大值也会被压回来。
 
 | 调用方给的 `maxTokens` | 实际发出的 wire 值 |
 |---|---|
-| 未指定 | `maxTokensBudget` |
-| 大于预算（如 1000） | `maxTokensBudget` |
-| 小于预算（如 8） | 保留 8（更严的值不会被放宽） |
+| 未指定 | 该模型的上限 |
+| 大于上限（如 1000 但上限 128K） | 该模型的上限 |
+| 小于上限（如 8） | 保留 8（更严的值不会被放宽） |
 
 只改 `configuredMaxTokens` 不够：`dsh-llm` 的 `resolveCallWithInfo()` 只在调用方**没给**时才填默认值。硬上限必须落在 adapter 的 stream 路径上，本插件就是这么做的，且**没有** patch 任何全局。
 
-模型容量两项是本地保守值：上游未披露，插件不伪称它们来自服务端。如果真实上限更低，请调小。
+模型容量两项：上下文对所有模型统一按 1M 声明；输出按上表逐模型设置。上游对部分模型未公开规格，插件不伪称这些数字来自服务端实时目录。
 
 ## 思考档位与模型能力
 
@@ -121,9 +159,9 @@ Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.cr
 - GPT 用 `reasoning_effort`；GPT-5.6 的 `off` 映射为 `none`，未指定时本插件使用 `medium`。GPT-6.1 未指定时省略该字段，采用中转默认。
 - DeepSeek 用 `thinking.type` 开关和 `reasoning_effort` 强度。未指定时保持原来的关闭状态；显式开启或关闭不再被签名桥覆盖，签名始终覆盖最终请求字节。
 - `claude-opus-5.5` 单独使用原生 Messages 协议，思考强度发往 `output_config.effort`；保留池里带点的模型别名，不改成原厂带连字符的 ID。仅启用自适应思考及禁用温度参数这两项已核对的兼容声明，不开启额外 beta 能力。
-- 其他未适配 ID 暂不声明思考档位；这是当前插件适配范围，不表示模型本身没有推理能力。所有模型仍只声明文本输入，容量仍使用本地预算。
+- 其他未适配 ID 暂不声明思考档位；这是当前插件适配范围，不表示模型本身没有推理能力。所有模型声明 `text + image` 输入，输出上限按模型分别设置。
 - 档位取自模型厂商公开规范；本地真实生产适配器已验证 21 个已声明档位的参数、4 个缺省路径和 DeepSeek 思考内容流。**Croli 是否逐模型原样支持，尚未真实逐档验收。**
-- GPT 和 DeepSeek 保留原来的 Chat Completions 路径。Claude 5.5 通过 `/v1/messages` 发送，SDK 的本地 `?beta=true` 标记被规范为无 query 的原生路径，实际 beta 头保留；签名覆盖最终路径和请求体。原生文本、思考签名、工具调用和工具结果保留结构，图片仍拒绝。
+- GPT 和 DeepSeek 保留原来的 Chat Completions 路径。Claude 5.5 通过 `/v1/messages` 发送，SDK 的本地 `?beta=true` 标记被规范为无 query 的原生路径，实际 beta 头保留；签名覆盖最终路径和请求体。原生文本、思考签名、工具调用和工具结果保留结构，图片块原样转发。
 - Claude 5.5 的五档、缺省路径、文本和思考内容流，以及带签名的两轮工具结果回放均已通过本地生产适配器测试。新版已重载；`low` 档原生工具调用 → 工具结果 → 最终文本回复的两轮真实验收也已通过，详见下方记录。其他四档尚未逐档真实验收。
 - GPT-6.1 原生 Responses 协议未新增；Croli 经现有 Chat Completions 路径的工具转换没有专项实测，本轮不扩大修改 GPT 或 DeepSeek。
 
@@ -136,22 +174,49 @@ Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.cr
 
 **续期证据分开记录**：正式 `PrivateSessionStore` 已用真实会话强制续期一次，成功轮换并保存访问/刷新令牌，随后同一套纯 JS 模块完成模型生成与重建；到期前自动触发由假时钟本地用例覆盖。自然等待至到期后的长期无人值守运行仍未实测。
 
+## 模型可用性
+
+服务池的 `models` 数组会列出**当前没有可用渠道**的 id，选中它们只会在请求阶段失败。插件因此维护一个很小的排除表：
+
+| 模型 ID | 状态 | 依据 |
+|---|---|---|
+| `grok-4.6` | 已剔除 | 每次请求返回 `503 No available channel for model grok-4.6 under group default`；独立实现 `MYCF711/magpie-croli` 也因同一原因排除它（见其 `src/croli.mjs` 注释） |
+
+排除表只放**有实测证据**的条目：剔除一个其实可用的模型，等于悄悄拿掉用户能用的东西。要让某个模型回来，先删掉 `src/controller.mjs` 里 `UNAVAILABLE_MODELS` 的对应项，再刷新模型。
+
+`claude-sonnet-5`、`gemini-4-argon` 未做过真实请求验证，目前按正常模型展示。
+
+## 图片输入
+
+模型声明 `text + image`，签名桥支持两种协议各自的图片形状：
+
+- Chat Completions：`{type:'image_url', image_url:{url}}`，URL 必须是 `data:image/*;base64,` 或 http(s)。
+- 原生 Messages：`{type:'image', source:{type:'base64'|'url', ...}}`，`media_type` 必须是 `image/*`。
+
+畸形图片（`javascript:`、`data:text/html`、缺字段、混入 tool 部分）仍在**签名和发出之前**拒绝，不会把无效字节发给上游。
+
+**真实证据**：用 `DeepSeek-V4.1-Flash` 发过一次带 1×1 红色 PNG 的请求，返回 HTTP 200 且模型正确回答 `Red`，说明中转确实解析了图片内容。
+
 ## 分发
 
-`package.json` 的 `files` 只包含 `src`、`client`、`locale`、`cordis.patch.yml`、`README.md`——**不包含任何原生二进制，也不包含 `scripts`**。纯 JS 实现，安装后不需要额外的可执行文件或权限设置。
+`package.json` 的 `files` 包含 `src`、`client`、`locale`、`cordis.patch.yml`、`README.md` 和用户提供的 `welcome-hero-idle.png` 图标——**不包含任何原生二进制，也不包含 `scripts`**。纯 JS 实现，安装后不需要额外的可执行文件或权限设置。
 
-工作区里还留着早期原生路线的历史二进制和诊断脚本；`resources` 与 `scripts` 不在发布清单中。`src/native-runtime.mjs`、`src/croli-client.mjs` 仍随 `src` 目录保留为兼容源码，但正式入口 `src/index.mjs` 不引用它们，当前运行不依赖任何 EXE。未擅自删除用户工作区的历史文件。
+2026-11-29 经用户确认，已清理早期原生路线的 23 个历史文件（95,231,786 字节，约 90.8 MiB）：旧 EXE、诊断脚本、原生测试与 fixtures，以及正式入口不可达的两份兼容源码。当前正式模块和回归测试全部保留；没有删除登录、设备或模型选择数据。
+
+Croli 客户端可以卸载：当前运行不读取其安装目录、进程或客户端数据。保留本插件自己的 `dataDir`；实际卸载后的独立端到端回归尚未执行。
 
 ## 测试
 
 ```sh
-node scripts/controller.test.mjs             # 31 项
-node scripts/host.test.mjs                   # 13 项
+node scripts/controller.test.mjs             # 49 项
+node scripts/model-preferences.test.mjs      #  4 项
+node scripts/croli-account.test.mjs          # 10 项
+node scripts/host.test.mjs                   # 14 项
 node scripts/provider-stream.test.mjs        # 13 项
 node scripts/device-signing.test.mjs         # 10 项
 node scripts/device-registration.test.mjs    #  4 项
 node scripts/native-relay-client.test.mjs    #  4 项
-node scripts/signed-relay-bridge.test.mjs    #  8 项
+node scripts/signed-relay-bridge.test.mjs    # 12 项
 node scripts/direct-session.test.mjs         #  6 项
 node scripts/private-session-store.test.mjs  #  5 项
 node scripts/device-login.test.mjs           #  6 项
@@ -160,7 +225,7 @@ node scripts/proxy-chat-once.test.mjs        #  4 项
 node scripts/browser-login.test.mjs          #  5 项
 ```
 
-合计 **112 项**（直接依次运行上列 13 个文件，全 pass；受限沙箱不要使用包管理器包装测试），全部本地 fixture：只用假凭据、临时目录和自建回环 HTTP/SSE 服务，无外网、不启动真实 Croli、不碰真实账号。`device-login.test.mjs` 的 6 项仍保留，用途是给 `userinfo` 等共享逻辑做委托验证——设备码的 `startLogin` 目前不从 Host 调用，不是现行登录方式。
+合计 **151 项**（直接依次运行上列 15 个文件，全 pass；受限沙箱不要使用包管理器包装测试），全部本地 fixture：只用假凭据、临时目录和自建回环 HTTP/SSE 服务，无外网、不启动真实 Croli、不碰真实账号。`device-login.test.mjs` 的 6 项仍保留，用途是给 `userinfo` 等共享逻辑做委托验证——设备码的 `startLogin` 目前不从 Host 调用，不是现行登录方式。
 
 `provider-stream.test.mjs` 的传输守卫只允许本文件自建 fixture 的 loopback 端口；任何其他目标在发出字节前就被拒绝，所以"没有真实请求"这条是可断言的。
 
@@ -177,8 +242,18 @@ Node 的 `node --test` 聚合模式在本机沙箱下可能需要 `--test-isolat
 - 会话续期：有效令牌 0 次网络、到期前续期并原子保存、两个并发只续一次、超时/失败留 pending 且不重复、跨实例锁不抢。
 - 设备注册：已注册直接复用 0 次注册请求、首次注册签名校验通过并落盘、失败后再调用不会多发一次注册。
 - `status` 序列化后不含控制令牌、池密钥、URL 或账号身份；请求策略（loopback、方法、跨站拒绝、`busy` 单飞）有直接用例。
+- 启动自动恢复：已登录时一次读取会话 + 一次取池后模型直接可用；未登录时不取池、不写错误；缺设备时报 `device_registration_required` 但仍是"用户没做错事"的中性状态；恢复期间点击得到 `busy` 而不是与取池竞争；恢复途中 dispose 不会发布迟到的模型池。
+- 图片转发：Chat Completions 的 `image_url` 与原生 Messages 的 `image` block 原样透传；`javascript:`、`data:text/html`、缺字段、混入 tool 部分的畸形图片在发出前被拒绝（4 个新用例）。
+- 模型可用性过滤：`grok-4.6` 不出现在目录里；整条资源全是不可用模型时不产生空路由。
+- 按模型输出上限：`DeepSeek-V4.1-Flash` 取 384000，其余取 128000，无实测值的模型回落到配置预算。
 
 **已真实验证（外部服务）**
+
+- **图片输入**：`DeepSeek-V4.1-Flash` + 1×1 红色 PNG，HTTP 200 且回答 `Red`（单次请求、无重试）。
+- **启动自动恢复**：重启 DSH 后未点任何按钮即恢复 8 个模型、`error: null`；剔除 grok 后为 7 个。
+- **模型剔除**：`grok-4.6` 每次请求均 `503 No available channel`，独立实现同样排除。
+
+**以下为更早的验收记录**（当时服务池返回 8 个模型；`grok-4.6` 剔除后现为 7 个。记录保留原文，不追改历史数据）
 
 - **当前纯 JS 版本**：浏览器 PKCE 授权 → 用户浏览器显示 Signed in → 回调写入私有 `auth.json` → `check-auth` 为真 → 取池 **8 个模型**，全程无 Croli 进程（`processReady: false`，Croli 进程数 0）。
 - 当前正式 `PrivateSessionStore`：真实强制续期一次，访问令牌和刷新令牌均变化并保存；随后复用同一设备查池成功，未新增设备。
@@ -210,12 +285,14 @@ Node 的 `node --test` 聚合模式在本机沙箱下可能需要 `--test-isolat
 **未验证（不要当成已完成）**
 
 - **自然真实到期（而非假时钟）后的自动续期**；长期无人值守运行未验证。
-- Web 端卡片在真实页面里的渲染与按钮可用性（只做了模块级加载与槽注册断言，没有浏览器截图/DOM 控制）。
-- 浏览器手动选模型后的整条调用链未直接观察；DeepSeek 系模型出现过无文本或缺少 `[DONE]` 的断流（原客户端也有相同现象），不能据此认为整个服务不可用。
+- Web 端卡片的实际渲染与按钮可用性（只做了模块级加载与槽注册断言，没有浏览器截图/DOM 控制）。启动自动恢复同样未在浏览器里目视确认。
+- **大输出上限未压测**：384K / 128K 取自第三方实测与上游文档交叉核对，没有用真实请求跑到这个长度验证。
+- **图片只验证了 DeepSeek 一种**：`claude-opus-5.5` 的原生 Messages 图片块通过了本地 fixture，但没有做过真实请求；其他模型同理。
+- `claude-sonnet-5`、`gemini-4-argon` 从未做过真实请求验证（既没验证可用性，也没验证协议或图片）。
 - 卸载 Croli 桌面端后"仍可用"这一点：当前实现已不依赖它（无子进程、无原生二进制），但未在已卸载环境里单独回归。
 
 ## 许可
 
 本包为私有包（`"private": true`，`"license": "UNLICENSED"`），未授予任何开源许可。
 
-工作区里的 `resources/win32-x64/croli-server.exe` 是早期路线的第三方二进制副本，**不在本包的发布清单中**；其使用条件不因本包的 `UNLICENSED` 声明而改变，此处不作法律分析，也不提供分发建议。
+本包不包含 Croli 原生二进制。

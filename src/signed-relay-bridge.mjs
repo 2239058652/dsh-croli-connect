@@ -20,17 +20,26 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 
 import { deriveDeviceId, signDeviceRequest } from './device-signing.mjs'
+import { RESPONSES_MODELS } from './controller.mjs'
 
 const POOL_HOST = 'ds.croli.net'
 const POOL_PATH = '/v1'
 const MARKER = 'croli_free_device_proxy'
 const CHAT_PATH = '/chat/completions'
 const MESSAGES_PATH = '/messages'
+const RESPONSES_PATH = '/responses'
 const CLAUDE_MODEL = 'claude-opus-5.5'
 const MAX_BODY = 1_048_576
-const MAX_BUDGET = 32_768
+/**
+ * Highest output budget this bridge will ever forward.
+ *
+ * It has to sit at or above the largest real model output, because the bridge
+ * clamps independently of the plugin config: a smaller ceiling here silently
+ * overrides a larger configured budget. 384K covers the largest current model.
+ */
+const MAX_BUDGET = 393_216
 /** The budget used when the caller passes none at all. */
-const DEFAULT_BUDGET = 8192
+const DEFAULT_BUDGET = 32_768
 const TIMEOUT_MS = 120_000
 const FAILURE_BODY = JSON.stringify({ error: { message: 'Croli model request failed' } })
 /** Preserve the previous default only when no explicit thinking control arrived. */
@@ -73,9 +82,13 @@ function cap(value, fallback) {
 }
 
 /**
- * Text-only normalisation: a pure-text content array becomes one string.
- * This bridge declares text only, so array content carrying anything else — an
- * image part, a tool part — is refused rather than forwarded unchanged.
+ * Chat Completions: a pure-text array becomes one string, and an image part is
+ * passed through unchanged.
+ *
+ * The bridge used to refuse every non-text part. That made the models text-only
+ * by construction, which is not what the relay does: the pool accepts the normal
+ * `image_url` content parts. Only shapes this bridge cannot vouch for (tool parts
+ * mixed into a Chat Completions message, unknown part types) are still refused.
  * Returns `null` when a message must be rejected.
  */
 function normaliseMessages(messages) {
@@ -87,18 +100,64 @@ function normaliseMessages(messages) {
     if (!Array.isArray(content)) return message
     const textOnly = content.every(part => part !== null && typeof part === 'object'
       && part.type === 'text' && typeof part.text === 'string')
-    if (!textOnly) { rejected = true; return message }
-    return { ...message, content: content.map(part => part.text).join('') }
+    if (textOnly) return { ...message, content: content.map(part => part.text).join('') }
+    // An image survives as an image; anything else is still refused.
+    const supported = content.every(part => part !== null && typeof part === 'object'
+      && ((part.type === 'text' && typeof part.text === 'string') || isImagePart(part)))
+    if (!supported) { rejected = true; return message }
+    return message
   })
   return rejected ? null : normalised
 }
 
-/** Native text, thinking, and client-tool blocks keep their protocol structure. */
-function nativeMessagesAreText(request) {
+/**
+ * One Chat Completions image part: `{type:'image_url', image_url:{url}}` where the
+ * URL is an http(s) link or a base64 data URL. Anything else is not an image this
+ * bridge will forward.
+ */
+function isImagePart(part) {
+  if (part.type !== 'image_url') return false
+  const url = part.image_url?.url
+  if (typeof url !== 'string' || url === '' || url.length > MAX_BODY) return false
+  if (url.startsWith('data:image/')) return /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+$/iu.test(url)
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
+/** Native Messages image block: `{type:'image', source:{type:'base64'|'url', ...}}`. */
+function isNativeImageBlock(part) {
+  if (part.type !== 'image') return false
+  const source = part.source
+  if (source === null || typeof source !== 'object') return false
+  if (source.type === 'base64') {
+    return typeof source.media_type === 'string' && /^image\/[a-z0-9.+-]+$/iu.test(source.media_type)
+      && typeof source.data === 'string' && source.data !== '' && source.data.length <= MAX_BODY
+  }
+  if (source.type === 'url') {
+    if (typeof source.url !== 'string' || source.url === '') return false
+    try {
+      return new URL(source.url).protocol === 'https:'
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+/**
+ * Native Messages: text, signed thinking, client tools, and image blocks keep
+ * their protocol structure. An image block is forwarded as-is; this bridge only
+ * checks that it is a well-formed base64 or https image source.
+ */
+function nativeMessagesSupported(request) {
   const textPart = part => part !== null && typeof part === 'object'
     && part.type === 'text' && typeof part.text === 'string'
   const textContent = content => typeof content === 'string'
-    || (Array.isArray(content) && content.every(textPart))
+    || (Array.isArray(content) && content.every(part => textPart(part) || isNativeImageBlock(part)))
   if (request.system !== undefined && !textContent(request.system)) return false
   if (!Array.isArray(request.messages)) return false
   return request.messages.every(message => {
@@ -108,6 +167,7 @@ function nativeMessagesAreText(request) {
     return message.content.every(part => {
       if (part === null || typeof part !== 'object') return false
       if (textPart(part)) return true
+      if (isNativeImageBlock(part)) return true
       if (part.type === 'thinking') return typeof part.thinking === 'string' && typeof part.signature === 'string'
       if (part.type === 'redacted_thinking') return typeof part.data === 'string'
       if (part.type === 'tool_use') return typeof part.id === 'string' && typeof part.name === 'string'
@@ -126,11 +186,11 @@ function nativeMessagesAreText(request) {
  *
  * The requested cap may only lower the configured budget, never raise it:
  * `min(requested || budget, budget)`. Returns `null` for a body this bridge
- * will not send (non-text content).
+ * will not send (an unsupported content shape).
  */
 function prepareBody(request, defaultBudget, nativeMessages) {
   const messages = nativeMessages
-    ? (nativeMessagesAreText(request) ? request.messages : null)
+    ? (nativeMessagesSupported(request) ? request.messages : null)
     : normaliseMessages(request.messages)
   if (messages === null) return null
   const requested = cap(request.max_completion_tokens, cap(request.max_tokens, defaultBudget))
@@ -204,10 +264,11 @@ export async function createSignedRelayBridge(input) {
       send(res, 503, FAILURE_BODY)
       return
     }
-    // Two exact protocol paths; the SDK-only beta query is normalised away.
+    // Three exact protocol paths; the SDK-only beta query is normalised away.
     // Actual beta capabilities still travel in anthropic-beta; no arbitrary query.
     const path = req.url === `${route}${CHAT_PATH}` ? CHAT_PATH
-      : (req.url === `${route}${MESSAGES_PATH}` || req.url === `${route}${MESSAGES_PATH}?beta=true`) ? MESSAGES_PATH : null
+      : (req.url === `${route}${MESSAGES_PATH}` || req.url === `${route}${MESSAGES_PATH}?beta=true`) ? MESSAGES_PATH
+        : req.url === `${route}${RESPONSES_PATH}` ? RESPONSES_PATH : null
     if (path === null) {
       send(res, 404, FAILURE_BODY)
       return
@@ -299,8 +360,13 @@ export async function createSignedRelayBridge(input) {
       return
     }
 
-    // Only the explicitly adapted Claude alias uses Messages, never another model.
-    if ((request.model === CLAUDE_MODEL) !== (path === MESSAGES_PATH)) {
+    // The path must match the protocol the model is adapted for: the Claude alias
+    // uses Messages, Grok uses Responses, everything else uses Chat Completions.
+    // A mismatch is refused before any upstream byte is signed or sent.
+    const wantsMessages = request.model === CLAUDE_MODEL
+    const wantsResponses = RESPONSES_MODELS.includes(request.model)
+    const expectedPath = wantsMessages ? MESSAGES_PATH : wantsResponses ? RESPONSES_PATH : CHAT_PATH
+    if (path !== expectedPath) {
       send(res, 400, FAILURE_BODY)
       return
     }

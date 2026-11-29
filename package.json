@@ -10,17 +10,19 @@
     ".": "./src/index.mjs",
     "./client": "./client/index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./icon": "./welcome-hero-idle.png"
   },
   "files": [
     "src",
     "client",
     "locale",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "welcome-hero-idle.png"
   ],
   "scripts": {
-    "test": "node scripts/controller.test.mjs && node scripts/host.test.mjs && node scripts/provider-stream.test.mjs && node scripts/device-signing.test.mjs && node scripts/device-registration.test.mjs && node scripts/native-relay-client.test.mjs && node scripts/signed-relay-bridge.test.mjs && node scripts/direct-session.test.mjs && node scripts/private-session-store.test.mjs && node scripts/device-login.test.mjs && node scripts/device-registry.test.mjs && node scripts/proxy-chat-once.test.mjs && node scripts/browser-login.test.mjs",
+    "test": "node scripts/controller.test.mjs && node scripts/model-preferences.test.mjs && node scripts/croli-account.test.mjs && node scripts/host.test.mjs && node scripts/provider-stream.test.mjs && node scripts/device-signing.test.mjs && node scripts/device-registration.test.mjs && node scripts/native-relay-client.test.mjs && node scripts/signed-relay-bridge.test.mjs && node scripts/direct-session.test.mjs && node scripts/private-session-store.test.mjs && node scripts/device-login.test.mjs && node scripts/device-registry.test.mjs && node scripts/proxy-chat-once.test.mjs && node scripts/browser-login.test.mjs",
     "test:controller": "node scripts/controller.test.mjs",
     "test:host": "node scripts/host.test.mjs"
   },
@@ -32,7 +34,9 @@
     "client": {
       "platform": "web",
       "inject": [
-        "@deepseek-ai/dsh-client-ui-plugin-manager"
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
   }

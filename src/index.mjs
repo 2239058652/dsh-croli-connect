@@ -35,12 +35,14 @@
  */
 
 
+import { readFile } from 'node:fs/promises'
 import Schema from '@deepseek-ai/schemastery'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { resolveImageAttachmentAccess, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import { createProvider } from '@earendil-works/pi-ai'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
+import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy'
 import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy'
 
 import { BrowserLogin } from './browser-login.mjs'
@@ -48,13 +50,17 @@ import { DeviceLogin } from './device-login.mjs'
 import { DeviceRegistry } from './device-registry.mjs'
 import { PrivateSessionStore } from './private-session-store.mjs'
 import { DirectSession } from './direct-session.mjs'
+import { ModelPreferences } from './model-preferences.mjs'
+import { CroliAccount } from './croli-account.mjs'
 import {
   API_PREFIX,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_TOKENS,
+  MODEL_OUTPUT_LIMITS,
   PROVIDER_ROUTE,
   createCroliController,
   handleManagementRequest,
+  isLoopbackRequest,
   positiveInt,
   readField,
 } from './controller.mjs'
@@ -74,11 +80,14 @@ export const Config = Schema.object({
     .default(dshHomePath('croli-connect', 'data')),
   streamIdleTimeoutMs: Schema.number().description('一次模型流允许的最长空闲').default(120_000),
   contextWindowBudget: Schema.number()
-    .description('本地保守上下文预算（不是上游规格），仅用于模型能力声明')
+    .description('本地上下文预算（不是上游规格），写进模型能力声明；默认 1M')
     .default(DEFAULT_CONTEXT_WINDOW),
   maxTokensBudget: Schema.number()
-    .description('本地保守输出预算（不是上游规格），仅用于模型能力声明')
+    .description('本地输出上限（不是上游规格）：每次请求的输出 token 硬上限，默认 128K')
     .default(DEFAULT_MAX_TOKENS),
+  restoreOnStart: Schema.boolean()
+    .description('启动时自动检查已保存的登录并重建模型池；首次运行或回归测试可关闭')
+    .default(true),
 })
 
 /** Inert pi-ai credential lifecycle: this route never reads or writes a pi-ai credential record. */
@@ -141,6 +150,7 @@ export function createPiProviderFactory(resolveKey) {
       models,
       api: {
         'openai-completions': openAICompletionsApi(),
+        'openai-responses': openAIResponsesApi(),
         'anthropic-messages': anthropicMessagesApi(),
       },
     })
@@ -168,13 +178,16 @@ export class CappedPiAiAdapter extends PiAiAdapter {
   /**
    * @param {object} options whatever `PiAiAdapter` accepts
    * @param {number} maxTokensBudget positive integer ceiling for this instance
+   * @param {{ forModel?: (model: string | undefined) => number }} [limits]
+   *   optional per-model ceiling lookup; takes precedence over the flat budget
    */
-  constructor(options, maxTokensBudget) {
+  constructor(options, maxTokensBudget, limits) {
     super(options)
     if (!Number.isInteger(maxTokensBudget) || maxTokensBudget <= 0) {
       throw new TypeError('CappedPiAiAdapter needs a positive integer maxTokensBudget')
     }
     this.maxTokensBudget = maxTokensBudget
+    this.limits = limits
   }
 
   /**
@@ -183,10 +196,17 @@ export class CappedPiAiAdapter extends PiAiAdapter {
    * @returns {object} a copy carrying the clamped cap (never mutating the input)
    */
   clampOptions(options) {
+    // The ceiling is per model: DeepSeek's measured output is far larger than the
+    // Claude/GPT family, so one shared number would either strangle DeepSeek or
+    // claim more than the others can produce. `limits` is optional so this class
+    // still works as a plain global cap.
+    const ceiling = typeof this.limits?.forModel === 'function'
+      ? this.limits.forModel(options.model)
+      : this.maxTokensBudget
     const requested = options.maxTokens
     const capped = typeof requested === 'number' && Number.isFinite(requested) && requested > 0
-      ? Math.min(requested, this.maxTokensBudget)
-      : this.maxTokensBudget
+      ? Math.min(requested, ceiling)
+      : ceiling
     // pi-ai treats an omitted effort like off when the model maps off to 'none'.
     // These plugin profiles have no route-level reasoning default; give the two
     // GPT-5.6 models an explicit medium default while preserving explicit off.
@@ -233,7 +253,12 @@ export function createProfileFactory(options) {
     if (Number.isInteger(maxTokensBudget) && maxTokensBudget > 0) {
       for (const model of models) {
         if (model !== null && typeof model === 'object' && typeof model.id === 'string') {
-          configuredMaxTokens.set(model.id, maxTokensBudget)
+          // The descriptor already carries the measured ceiling for this model;
+          // the configured budget only fills in models with no measurement.
+          const own = Number.isInteger(model.maxTokens) && model.maxTokens > 0
+            ? model.maxTokens
+            : maxTokensBudget
+          configuredMaxTokens.set(model.id, own)
         }
       }
     }
@@ -244,9 +269,10 @@ export function createProfileFactory(options) {
       retryPolicy: resolveRetryPolicy(undefined, 'dsh-croli-connect retryPolicy'),
       configuredMaxTokens,
       modelErrors: new Map(),
-      // Text-only route: no image capability is declared.
+      // Image input is forwarded as text blocks plus image parts; the relay is
+      // the only thing that decides whether a given model actually accepts them.
       maxRequestImageBytes: 1_048_576,
-      maxRequestImages: 0,
+      maxRequestImages: 4,
       imageOffloadCountQuantum: 0,
       requestImagePixelBudget: 4_194_304,
       requestImageMaxBytes: 1_048_576,
@@ -263,6 +289,8 @@ export function apply(ctx, config = {}) {
       contextWindow: positiveInt(readField(config.contextWindowBudget), DEFAULT_CONTEXT_WINDOW),
       maxTokens: positiveInt(readField(config.maxTokensBudget), DEFAULT_MAX_TOKENS),
     },
+    // Default on; only an explicit `false` turns startup recovery off.
+    restoreOnStart: config.restoreOnStart !== false,
   }
 
   /**
@@ -292,12 +320,20 @@ export function apply(ctx, config = {}) {
   const directSession = new DirectSession({
     dataDir: settings.dataDir,
     store: sessionStore,
-    maxTokensBudget: settings.budgets.maxTokens,
+    // The bridge only needs a ceiling that is not lower than any model's own
+    // limit: the real per-model clamp happens in `CappedPiAiAdapter`, which sees
+    // the model id. Anything smaller here would silently strangle a model whose
+    // measured output exceeds the global default (DeepSeek).
+    maxTokensBudget: Math.max(settings.budgets.maxTokens, ...Object.values(MODEL_OUTPUT_LIMITS), 0),
   })
   const controller = createCroliController({
     settings,
     authClient,
     registerDevice: () => deviceRegistry.register(),
+    modelPreferences: new ModelPreferences({ dataDir: settings.dataDir }),
+    accountClient: new CroliAccount({
+      identityProvider: async () => ({ accessToken: (await sessionStore.getSession()).access_token }),
+    }),
     modelSource: {
       refresh: () => directSession.refresh(),
       close: () => directSession.stop(),
@@ -323,8 +359,15 @@ export function apply(ctx, config = {}) {
           resolveImageAccess: (attachments, ref) =>
             resolveImageAttachmentAccess(attachments, hostPath => ctx.get('fs')?.processPathFromHostPath(hostPath), ref),
         },
-        // The hard ceiling every request this adapter dispatches is clamped to.
+        // The hard ceiling every request this adapter dispatches is clamped to,
+        // resolved per model and never above the configured budget.
         settings.budgets.maxTokens,
+        {
+          forModel: model => {
+            const measured = typeof model === 'string' ? MODEL_OUTPUT_LIMITS[model] : undefined
+            return measured === undefined ? settings.budgets.maxTokens : measured
+          },
+        },
       ),
 
   })
@@ -338,7 +381,13 @@ export function apply(ctx, config = {}) {
   // Management routes: same policy object the fixture tests exercise.
   ctx.inject(['webServer'], webCtx => {
     for (const route of [
+      { path: `${API_PREFIX}/icon` },
       { path: `${API_PREFIX}/status` },
+      { path: `${API_PREFIX}/models` },
+      { path: `${API_PREFIX}/set-model` },
+      { path: `${API_PREFIX}/account` },
+      { path: `${API_PREFIX}/refresh-account` },
+      { path: `${API_PREFIX}/check-in` },
       { path: `${API_PREFIX}/start` },
       { path: `${API_PREFIX}/stop` },
       { path: `${API_PREFIX}/login` },
@@ -352,10 +401,27 @@ export function apply(ctx, config = {}) {
           kind: 'exact',
           path: route.path,
           handler: async (req, res) => {
+            if (route.path === `${API_PREFIX}/icon`) {
+              if (!isLoopbackRequest({ remoteAddress: req.socket?.remoteAddress, origin: req.headers.origin, secFetchSite: req.headers['sec-fetch-site'] })) {
+                return sendJson(res, 403, { ok: false, error: 'forbidden' })
+              }
+              if ((req.method ?? 'GET').toUpperCase() !== 'GET') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' })
+              try {
+                const image = await readFile(new URL('../welcome-hero-idle.png', import.meta.url))
+                res.statusCode = 200
+                res.setHeader('content-type', 'image/png')
+                res.setHeader('cache-control', 'no-store')
+                res.setHeader('x-content-type-options', 'nosniff')
+                res.setHeader('content-length', image.length)
+                return res.end(image)
+              } catch {
+                return sendJson(res, 503, { ok: false, error: 'icon_unavailable' })
+              }
+            }
             // A malformed login body is rejected before any action runs: an
             // invalid request must not have a side effect.
-            const isLogin = route.path.endsWith('/login')
-            if (isLogin) {
+            const hasBody = route.path.endsWith('/login') || route.path.endsWith('/set-model') || route.path.endsWith('/check-in')
+            if (hasBody) {
               const parsed = await readSmallJson(req)
               if (!parsed.ok) return sendJson(res, 400, { ok: false, error: parsed.code })
               const result = await handleManagementRequest(controller, {
@@ -382,8 +448,21 @@ export function apply(ctx, config = {}) {
     }
   })
 
+  // Rebuild the catalog from the already stored login on startup, exactly like the
+  // other connectors in this profile. Deferred out of `apply` so the promise is not
+  // awaited inside a plugin transaction, and unref'd so it never holds the process.
+  // Nothing here is interactive: no browser flow, no device registration, no
+  // credential write. On a first run it simply reports that it is not signed in.
+  const restoreTimer = settings.restoreOnStart
+    ? setTimeout(() => {
+        void controller.restore().catch(() => undefined)
+      }, 0)
+    : null
+  restoreTimer?.unref?.()
+
   // Teardown revokes the signed listener and cancels pending device authorization.
   ctx.effect(() => () => {
+    if (restoreTimer !== null) clearTimeout(restoreTimer)
     void controller.dispose().catch(() => undefined)
   })
 }

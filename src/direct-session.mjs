@@ -91,7 +91,7 @@ export class DirectSession {
     if (typeof options?.dataDir !== 'string' || options.dataDir === '') fail('bad_options')
     const transport = options.fetch ?? globalThis.fetch
     if (typeof transport !== 'function') fail('bad_options')
-    const budget = options.maxTokensBudget ?? 8192
+    const budget = options.maxTokensBudget ?? 131_072
     if (!Number.isInteger(budget) || budget <= 0) fail('bad_options')
     const now = options.now ?? Date.now
     if (typeof now !== 'function') fail('bad_options')

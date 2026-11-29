@@ -365,7 +365,9 @@ test('the production assembly advertises the pool models and resolves the route'
     assert.deepEqual(listed.map((model) => model.id).sort(), [FIXTURE_POOL_MODEL, FIXTURE_TOOL_MODEL].sort())
     for (const model of listed) {
       assert.equal(model.provider, 'croli')
-      assert.deepEqual(model.inputModalities, ['text'])
+      // Image input is declared again: the relay accepts it (verified with a real
+      // request), and the bridge now forwards image parts instead of refusing.
+      assert.deepEqual(model.inputModalities, ['text', 'image'])
     }
 
     // resolveModel answers the descriptor the route built.

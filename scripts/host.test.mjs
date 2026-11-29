@@ -109,6 +109,13 @@ function fakeContext() {
   return { ctx, record }
 }
 
+/**
+ * Every `apply()` in this file disables startup recovery: it reads the real data
+ * directory and would otherwise dial the live service. The recovery path itself is
+ * covered by `controller.test.mjs` with fixtures.
+ */
+const OFFLINE = { restoreOnStart: false }
+
 test('manifest exports match the patch row and inject list', () => {
   assert.equal(name, 'dsh-croli-connect', 'patch row name must equal the package name')
   assert.deepEqual(inject, ['llm'], 'only llm is injected; webServer is scoped')
@@ -123,9 +130,9 @@ test('Config declares only non-secret deployment knobs', () => {
     assert.equal(values[obsolete], undefined, 'native process configuration is no longer exposed')
   }
   assert.equal(values.streamIdleTimeoutMs, 120_000)
-  // Local conservative budgets, present and configurable.
-  assert.equal(values.contextWindowBudget, 131_072)
-  assert.equal(values.maxTokensBudget, 8_192)
+  // Local budgets, present and configurable: 1M context / 128K output by default.
+  assert.equal(values.contextWindowBudget, 1_048_576)
+  assert.equal(values.maxTokensBudget, 131_072)
   for (const forbidden of ['apiKey', 'apiKeyEnv', 'token', 'accessToken', 'password']) {
     assert.ok(!(forbidden in values), `Config must not carry a secret field: ${forbidden}`)
   }
@@ -133,7 +140,7 @@ test('Config declares only non-secret deployment knobs', () => {
 
 test('apply registers one empty provider route and the management routes', () => {
   const { ctx, record } = fakeContext()
-  apply(ctx, {})
+  apply(ctx, OFFLINE)
 
   assert.deepEqual(record.adapterRoutes, [PROVIDER_ROUTE], 'no model ids are invented')
   assert.equal(record.providers.length, 1)
@@ -143,11 +150,17 @@ test('apply registers one empty provider route and the management routes', () =>
 
   const paths = record.routes.map(route => route.path).sort()
   assert.deepEqual(paths, [
+    `${API_PREFIX}/account`,
     `${API_PREFIX}/cancel-login`,
     `${API_PREFIX}/check-auth`,
+    `${API_PREFIX}/check-in`,
+    `${API_PREFIX}/icon`,
     `${API_PREFIX}/login`,
+    `${API_PREFIX}/models`,
+    `${API_PREFIX}/refresh-account`,
     `${API_PREFIX}/refresh-models`,
     `${API_PREFIX}/register-device`,
+    `${API_PREFIX}/set-model`,
     `${API_PREFIX}/start`,
     `${API_PREFIX}/status`,
     `${API_PREFIX}/stop`,
@@ -157,7 +170,7 @@ test('apply registers one empty provider route and the management routes', () =>
 
 test('mounting reads no credential service and starts no runtime', () => {
   const { ctx, record } = fakeContext()
-  apply(ctx, {})
+  apply(ctx, OFFLINE)
   // `attachments`/`fs` are read lazily per request by the adapter, never on mount.
   assert.deepEqual(record.servicesRead, [])
   assert.equal(record.credentialsTouched, 0)
@@ -167,7 +180,7 @@ test('mounting reads no credential service and starts no runtime', () => {
 
 test('adapter advertises no model before a pool supplies one', async () => {
   const { ctx, record } = fakeContext()
-  apply(ctx, {})
+  apply(ctx, OFFLINE)
   const adapter = record.adapter
   assert.equal(typeof adapter.listModels, 'function')
   // An empty catalog with no credential must answer "no models", not invent one
@@ -178,7 +191,7 @@ test('adapter advertises no model before a pool supplies one', async () => {
 
 test('teardown is safe when no runtime was ever created', async () => {
   const { ctx, record } = fakeContext()
-  apply(ctx, {})
+  apply(ctx, OFFLINE)
   const disposer = record.lastDisposer
   assert.equal(typeof disposer, 'function')
   await disposer()
@@ -256,7 +269,7 @@ test('CappedPiAiAdapter clamps down, preserves smaller values, and never exceeds
 
 test('the applied adapter is a real PiAiAdapter wired to the production factories', async () => {
   const { ctx, record } = fakeContext()
-  apply(ctx, {})
+  apply(ctx, OFFLINE)
   // The adapter is the real class, so its own contract applies: an empty catalog
   // and no configured credential must answer an empty list rather than throw.
   // `PiAiAdapter.resolveApiKey` is private, so the observable public surface is
@@ -264,4 +277,22 @@ test('the applied adapter is a real PiAiAdapter wired to the production factorie
   assert.equal(record.adapter.constructor.name, 'CappedPiAiAdapter')
   assert.ok(record.adapter instanceof PiAiAdapter, 'the capping adapter must remain a real PiAiAdapter')
   assert.deepEqual(await record.adapter.listModels(PROVIDER_ROUTE), [])
+})
+
+test('the icon route serves the supplied PNG only to loopback GET requests', async () => {
+  const { ctx, record } = fakeContext()
+  apply(ctx, OFFLINE)
+  const route = record.routes.find(entry => entry.path === `${API_PREFIX}/icon`)
+  async function request(method = 'GET', remoteAddress = '127.0.0.1') {
+    const response = { headers: {}, setHeader(name, value) { this.headers[name] = value }, end(value) { this.body = value } }
+    await route.handler({ method, socket: { remoteAddress }, headers: {} }, response)
+    return response
+  }
+  const ok = await request()
+  assert.equal(ok.statusCode, 200)
+  assert.equal(ok.headers['content-type'], 'image/png')
+  assert.ok(ok.body.length <= 256 * 1024)
+  assert.equal(ok.body.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
+  assert.equal((await request('POST')).statusCode, 405)
+  assert.equal((await request('GET', '10.0.0.1')).statusCode, 403)
 })

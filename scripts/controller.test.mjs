@@ -21,7 +21,10 @@ import test from 'node:test'
 
 import {
   API_PREFIX,
+  MODEL_OUTPUT_LIMITS,
   PROVIDER_ROUTE,
+  RESPONSES_MODELS,
+  UNAVAILABLE_MODELS,
   buildRoutes,
   buildStatus,
   createCroliController,
@@ -127,7 +130,7 @@ const SETTINGS = Object.freeze({
  *
  * @param {{ ready?: boolean, pool?: object[], onEmit?: () => void, onReplace?: () => void }} [options]
  */
-function harness({ ready = false, pool, onEmit, onReplace, modelSource, authClient } = {}) {
+function harness({ ready = false, pool, onEmit, onReplace, modelSource, authClient, modelPreferences, accountClient } = {}) {
   const runtime = fakeRuntime({ ready })
   const client = fakeClient({ pool })
   const registry = { routes: [], emits: [], replaces: [], lastAdapter: null, providers: [] }
@@ -173,6 +176,8 @@ function harness({ ready = false, pool, onEmit, onReplace, modelSource, authClie
     clientFactory: () => { if (authClient) throw Error('native client forbidden'); return client },
     authClient,
     modelSource,
+    modelPreferences,
+    accountClient,
   })
   return { controller, runtime, client, registry, modelsByRoute }
 }
@@ -274,6 +279,51 @@ test('Claude Opus 5.5 keeps its relay alias and uses native Messages without dup
   for (const other of models.slice(1)) {
     assert.equal(other.api, 'openai-completions')
     assert.equal(other.baseUrl, FIXTURE_POOL[0].endpoint)
+  }
+})
+
+test('a model the upstream cannot serve is never advertised', () => {
+  const ids = ['DeepSeek-V4.1-Flash', 'grok-4.6', 'gpt-6.1-sol']
+  const { models } = buildRoutes([{ ...FIXTURE_POOL[0], models: ids }], SETTINGS.budgets).routes[0]
+  // Grok answers `503 No available channel for model grok-4.6` upstream, so it is
+  // hidden instead of being offered and failing at request time.
+  assert.deepEqual(models.map(model => model.id), ['DeepSeek-V4.1-Flash', 'gpt-6.1-sol'])
+  assert.deepEqual([...UNAVAILABLE_MODELS], ['grok-4.6'])
+})
+
+test('an entry whose every model is unavailable contributes no route at all', () => {
+  const { routes } = buildRoutes([{ ...FIXTURE_POOL[0], models: ['grok-4.6'] }], SETTINGS.budgets)
+  assert.deepEqual(routes, [])
+})
+
+test('each model carries its own measured output ceiling', () => {
+  const ids = ['DeepSeek-V4.1-Flash', 'gpt-6.1-sol', 'claude-opus-5.5', 'unknown-model']
+  const { models } = buildRoutes([{ ...FIXTURE_POOL[0], models: ids }], SETTINGS.budgets).routes[0]
+  // DeepSeek's measured output (384K) is larger than the shared default, so the
+  // budget must not clamp it; the others use their own measured value.
+  assert.equal(models[0].maxTokens, 384_000)
+  assert.equal(models[1].maxTokens, 128_000)
+  assert.equal(models[2].maxTokens, 128_000)
+  // A model with no measurement keeps the configured budget.
+  assert.equal(models[3].maxTokens, SETTINGS.budgets.maxTokens)
+  for (const model of models) {
+    assert.ok(model.input.includes('image'), `${model.id} accepts image input`)
+  }
+})
+
+test('every remaining model uses Chat Completions except the native Claude alias', () => {
+  const ids = ['gpt-6.1-sol', 'claude-opus-5.5', 'DeepSeek-V4.1-Flash']
+  const { models } = buildRoutes([{ ...FIXTURE_POOL[0], models: ids }], SETTINGS.budgets).routes[0]
+  // Routing Grok to /responses was tried against the live relay and still
+  // answered 503, so no model claims that protocol until one is observed to work.
+  assert.deepEqual([...RESPONSES_MODELS], [], 'no model claims the Responses protocol')
+  assert.equal(models[0].api, 'openai-completions')
+  assert.equal(models[0].baseUrl, FIXTURE_POOL[0].endpoint)
+  assert.equal(models[1].api, 'anthropic-messages')
+  assert.equal(models[1].baseUrl, 'https://pool.example/r/aaa', 'Anthropic still drops the trailing /v1')
+  assert.equal(models[2].api, 'openai-completions')
+  for (const model of models) {
+    assert.ok(model.input.includes('image'), `${model.id} accepts image input`)
   }
 })
 
@@ -777,4 +827,279 @@ test('direct mode refreshes and revokes models without constructing any native c
   } finally { await controller.dispose() }
   assert.deepEqual(runtime.state.calls, [])
   assert.ok(calls.includes('close') && calls.includes('dispose') && calls.includes('source-dispose'))
+})
+
+test('model management keeps the full list while filtering enabled models on stable routes', async t => {
+  let saved = ['model-alpha']
+  const modelPreferences = {
+    disabled: () => [...saved],
+    saveDisabled: ids => { saved = [...ids] },
+  }
+  const { controller, modelsByRoute, registry } = harness({ modelPreferences })
+  t.after(() => controller.dispose())
+  assert.deepEqual(controller.models(), { models: [], enabledCount: 0, totalCount: 0 })
+  await controller.run('start')
+  await controller.run('refreshModels')
+  assert.equal(controller.status().modelCount, 2)
+  assert.equal(controller.models().totalCount, 3)
+  assert.equal(controller.models().models.find(m => m.id === 'model-alpha').enabled, false)
+  assert.deepEqual(modelsByRoute.get('croli').map(m => m.id), ['model-beta'])
+  assert.deepEqual(modelsByRoute.get('croli-pool-1').map(m => m.id), ['model-gamma'])
+  const snapshot = JSON.stringify(controller.models())
+  for (const privateValue of ['POOL_KEY', 'https://', 'baseUrl', 'CONTROL_TOKEN']) assert.ok(!snapshot.includes(privateValue))
+  let result = await controller.run('setModel', { modelId: 'model-beta', enabled: false })
+  assert.equal(result.status, 200)
+  assert.equal(result.payload.enabledCount, 1)
+  assert.equal(await registry.lastAdapter.resolveApiKey('croli'), undefined)
+  assert.deepEqual(registry.routes, ['croli', 'croli-pool-1'])
+  assert.deepEqual(saved, ['model-alpha', 'model-beta'])
+  await controller.run('refreshModels')
+  assert.equal(controller.models().enabledCount, 1)
+  result = await controller.run('setModel', { modelId: 'model-alpha', enabled: true })
+  assert.equal(result.status, 200)
+  assert.deepEqual(modelsByRoute.get('croli').map(m => m.id), ['model-alpha'])
+  assert.deepEqual(saved, ['model-beta'])
+  await controller.run('stop')
+  assert.equal(controller.models().totalCount, 0)
+})
+
+test('model edits reject unknown ids, invalid values and persistence failures', async t => {
+  const { controller } = harness({ modelPreferences: {
+    disabled: () => [],
+    saveDisabled: () => { throw Object.assign(new Error('private path'), { code: 'model_preferences_write_failed' }) },
+  } })
+  t.after(() => controller.dispose())
+  await controller.run('start')
+  await controller.run('refreshModels')
+  assert.equal((await controller.run('setModel', { modelId: 'missing', enabled: false })).payload.error, 'unknown_model')
+  assert.equal((await controller.run('setModel', { modelId: 'model-alpha', enabled: 'false' })).payload.error, 'invalid_model')
+  const failed = await controller.run('setModel', { modelId: 'model-alpha', enabled: false })
+  assert.equal(failed.payload.error, 'model_preferences_write_failed')
+  assert.equal(controller.models().enabledCount, 3)
+  assert.ok(!JSON.stringify(failed).includes('private path'))
+})
+
+test('model routes enforce loopback and method checks and forward only explicit model choices', async t => {
+  const { controller } = harness()
+  t.after(() => controller.dispose())
+  await controller.run('start')
+  await controller.run('refreshModels')
+  const request = { path: `${API_PREFIX}/models`, method: 'GET', remoteAddress: '127.0.0.1' }
+  assert.equal((await handleManagementRequest(controller, request)).payload.totalCount, 3)
+  assert.equal((await handleManagementRequest(controller, { ...request, remoteAddress: '10.0.0.1' })).status, 403)
+  assert.equal((await handleManagementRequest(controller, { ...request, method: 'POST' })).status, 405)
+  const edit = await handleManagementRequest(controller, { ...request, path: `${API_PREFIX}/set-model`, method: 'POST', body: { modelId: 'model-alpha', enabled: false } })
+  assert.equal(edit.status, 200)
+  assert.equal(edit.payload.enabledCount, 2)
+})
+
+test('account reads are inert snapshots and explicit refresh exposes only account-module results', async t => {
+  const calls = []
+  const accountClient = {
+    async getBalance() { calls.push('balance'); return { balance: 42, trial: { active: true, remainingCredits: 12, nextResetAt: null } } },
+    async getCheckinTasks() { calls.push('tasks'); return { tasks: [{ id: 'daily', progress: 0, target: 1, checkedIn: false, available: true }] } },
+  }
+  const { controller } = harness({ accountClient })
+  t.after(() => controller.dispose())
+  const request = { path: `${API_PREFIX}/account`, method: 'GET', remoteAddress: '127.0.0.1' }
+  assert.equal((await handleManagementRequest(controller, request)).payload.balance, null)
+  assert.deepEqual(calls, [])
+  const refreshed = await controller.run('refreshAccount')
+  assert.equal(refreshed.payload.account.balance, 42)
+  assert.deepEqual(calls, ['balance', 'tasks'])
+  assert.equal(controller.account().checkinTasks[0].id, 'daily')
+  const copy = controller.account()
+  copy.trial.remainingCredits = 999
+  copy.checkinTasks[0].checkedIn = true
+  assert.equal(controller.account().trial.remainingCredits, 12)
+  assert.equal(controller.account().checkinTasks[0].checkedIn, false)
+  await controller.run('stop')
+  assert.equal(controller.account().balance, null)
+})
+
+test('a completed check-in remains successful when the subsequent account read fails', async t => {
+  let submissions = 0
+  const { controller } = harness({ accountClient: {
+    async checkIn(taskId) { assert.equal(taskId, 'daily'); submissions += 1; return { creditsAwarded: 10 } },
+    async getBalance() { throw Object.assign(new Error('SECRET'), { code: 'http_error' }) },
+    async getCheckinTasks() { return { tasks: [{ id: 'daily', progress: 1, target: 1, checkedIn: true, available: false }] } },
+  } })
+  t.after(() => controller.dispose())
+  const result = await handleManagementRequest(controller, {
+    path: `${API_PREFIX}/check-in`, method: 'POST', remoteAddress: '127.0.0.1', body: { taskId: 'daily' },
+  })
+  assert.equal(result.status, 200)
+  assert.equal(result.payload.ok, true)
+  assert.equal(result.payload.creditsAwarded, 10)
+  assert.equal(result.payload.account.error, 'http_error')
+  assert.equal(result.payload.account.checkinTasks[0].checkedIn, true)
+  assert.equal(submissions, 1)
+  assert.ok(!JSON.stringify(result).includes('SECRET'))
+})
+
+test('a failed check-in read keeps the balance and reports each half separately', async t => {
+  const { controller } = harness({ accountClient: {
+    async getBalance() { return { balance: 10000, trial: { active: true, remainingCredits: 1990, nextResetAt: null } } },
+    async getCheckinTasks() { throw Object.assign(new Error('private shape'), { code: 'invalid_response' }) },
+  } })
+  t.after(() => controller.dispose())
+  const result = await controller.run('refreshAccount')
+  // A usable balance is not thrown away because the task list could not be read.
+  assert.equal(result.status, 200)
+  assert.equal(result.payload.account.balance, 10000)
+  assert.equal(result.payload.account.error, null)
+  assert.equal(result.payload.account.checkinError, 'invalid_response')
+  assert.deepEqual(result.payload.account.checkinTasks, [])
+  assert.ok(!JSON.stringify(result).includes('private shape'))
+})
+
+test('a refresh where both halves fail is reported once as an action failure', async t => {
+  const { controller } = harness({ accountClient: {
+    async getBalance() { throw Object.assign(new Error('a'), { code: 'transport_error' }) },
+    async getCheckinTasks() { throw Object.assign(new Error('b'), { code: 'invalid_response' }) },
+  } })
+  t.after(() => controller.dispose())
+  const result = await controller.run('refreshAccount')
+  assert.equal(result.status, 502)
+  assert.equal(result.payload.error, 'transport_error')
+  assert.equal(controller.account().balance, null)
+})
+
+test('account actions reject cross-site callers and unknown methods before any upstream call', async t => {
+  let calls = 0
+  const { controller } = harness({ accountClient: { async checkIn() { calls += 1 } } })
+  t.after(() => controller.dispose())
+  const request = { path: `${API_PREFIX}/check-in`, method: 'POST', remoteAddress: '127.0.0.1', body: { taskId: 'daily' } }
+  assert.equal((await handleManagementRequest(controller, { ...request, secFetchSite: 'cross-site' })).status, 403)
+  assert.equal((await handleManagementRequest(controller, { ...request, method: 'GET' })).status, 405)
+  assert.equal(calls, 0)
+})
+
+test('startup restore republishes a stored login without any user click', async () => {
+  const calls = []
+  const authClient = {
+    async authStatus() { calls.push('auth'); return { configured: true, authenticated: true, pending: false } },
+    async cancelLogin() {},
+    async dispose() {},
+  }
+  const source = {
+    async refresh() { calls.push('refresh'); return FIXTURE_POOL },
+    async close() { calls.push('close') },
+    async dispose() {},
+  }
+  const { controller } = harness({ authClient, modelSource: source })
+  try {
+    assert.equal(controller.status().modelCount, 0, 'nothing is published before restore')
+    const result = await controller.restore()
+    assert.deepEqual(result, { restored: true })
+    assert.deepEqual(calls, ['auth', 'refresh'])
+    assert.equal(controller.status().authenticated, true)
+    assert.equal(controller.status().connectionReady, true)
+    assert.equal(controller.status().modelReady, true)
+    assert.equal(controller.status().modelCount, 3, 'the fixture pool publishes three models')
+    assert.equal(controller.status().error, null, 'a successful restore leaves no error behind')
+  } finally { await controller.dispose() }
+})
+
+test('startup restore stays silent and signs nobody in when no session is stored', async () => {
+  let refreshed = 0
+  const authClient = {
+    async authStatus() { return { configured: false, authenticated: false, pending: false, error: null } },
+    async cancelLogin() {},
+    async dispose() {},
+  }
+  const { controller } = harness({ authClient, modelSource: {
+    async refresh() { refreshed += 1; return FIXTURE_POOL },
+    async close() {},
+    async dispose() {},
+  } })
+  try {
+    assert.deepEqual(await controller.restore(), { restored: false, code: 'not_signed_in' })
+    assert.equal(refreshed, 0, 'no pool is fetched before the account is confirmed')
+    assert.equal(controller.status().modelCount, 0)
+    assert.equal(controller.status().error, null, 'restore never reports itself as a user-visible error')
+  } finally { await controller.dispose() }
+})
+
+test('startup restore reports a missing device without breaking the card', async () => {
+  const { controller } = harness({
+    authClient: {
+      async authStatus() { return { configured: true, authenticated: true, pending: false } },
+      async cancelLogin() {},
+      async dispose() {},
+    },
+    modelSource: {
+      async refresh() { throw Object.assign(new Error('private path'), { code: 'device_registration_required' }) },
+      async close() {},
+      async dispose() {},
+    },
+  })
+  try {
+    assert.deepEqual(await controller.restore(), { restored: false, code: 'device_registration_required' })
+    assert.equal(controller.status().modelCount, 0)
+    assert.equal(controller.status().error, null, 'the user has not failed at anything yet')
+    assert.ok(!JSON.stringify(controller.status()).includes('private path'))
+    // The explicit buttons still work afterwards.
+    assert.equal((await controller.run('checkAuth')).status, 200)
+  } finally { await controller.dispose() }
+})
+
+test('a click during startup restore is refused as busy instead of racing the pool', async () => {
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const { controller } = harness({
+    authClient: {
+      async authStatus() { return { configured: true, authenticated: true, pending: false } },
+      async cancelLogin() {},
+      async dispose() {},
+    },
+    modelSource: {
+      refresh: () => pending,
+      async close() {},
+      async dispose() {},
+    },
+  })
+  try {
+    const restoring = controller.restore()
+    assert.equal((await controller.run('refreshModels')).payload.error, 'busy')
+    release(FIXTURE_POOL)
+    assert.deepEqual(await restoring, { restored: true })
+    assert.equal(controller.status().modelCount, 3)
+  } finally { await controller.dispose() }
+})
+
+test('disposing during startup restore never publishes the late pool', async () => {
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const { controller } = harness({
+    authClient: {
+      async authStatus() { return { configured: true, authenticated: true, pending: false } },
+      async cancelLogin() {},
+      async dispose() {},
+    },
+    modelSource: {
+      refresh: () => pending,
+      async close() {},
+      async dispose() {},
+    },
+  })
+  const restoring = controller.restore()
+  await controller.dispose()
+  release(FIXTURE_POOL)
+  assert.equal((await restoring).restored, false)
+  assert.equal(controller.status().modelCount, 0)
+})
+
+test('disposing during an account refresh prevents late account publication', async () => {
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const { controller } = harness({ accountClient: {
+    getBalance: () => pending,
+    async getCheckinTasks() { return { tasks: [] } },
+  } })
+  const result = controller.run('refreshAccount')
+  await controller.dispose()
+  release({ balance: 99, trial: { active: false, remainingCredits: null, nextResetAt: null } })
+  assert.equal((await result).payload.error, 'runtime_changed')
+  assert.equal(controller.account().balance, null)
 })
