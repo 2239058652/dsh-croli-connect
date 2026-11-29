@@ -1,0 +1,16 @@
+# dsh-croli-connect bundle patch.
+#
+# 只插入本插件自己的这一行，不覆盖、不重排任何既有 provider / profile 行。
+#
+#   · id      llm-croli       —— 本插件的 entry id，settings 写入时用的也是它
+#   · name    dsh-croli-connect —— 必须等于 package.json 的 name
+#   · config  {}              —— 插件 Config 由 ./src/index.mjs 的 Config 导出校验
+#
+# Host 半身（./src/index.mjs 的 apply）负责两件事：
+#   1. ctx.llm.registerAdapter(['croli'], adapter) —— 注册 provider route `croli`
+#   2. ctx.webServer.register(...) —— 挂 /api/croli-connect/* 的本地只本机路由
+# 浏览器半身（./client/index.js）只注册一张 plugins.bundle.config 卡片。
+- insert:
+    - id: llm-croli
+      name: 'dsh-croli-connect'
+      config: {}

@@ -1,0 +1,41 @@
+# Local dependencies and generated output
+node_modules/
+.pnpm-store/
+coverage/
+
+# Private runtime state and credentials
+.env
+.env.*
+data/
+logs/
+captures/
+auth.json
+direct-device.json
+auth-session.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.log
+
+# Historical third-party binaries and native probe fixtures
+resources/
+*.exe
+*.dll
+
+# Keep only the current pure-JavaScript regression suite and its helper
+scripts/*
+!scripts/controller.test.mjs
+!scripts/host.test.mjs
+!scripts/provider-stream.test.mjs
+!scripts/device-signing.test.mjs
+!scripts/device-registration.test.mjs
+!scripts/native-relay-client.test.mjs
+!scripts/signed-relay-bridge.test.mjs
+!scripts/direct-session.test.mjs
+!scripts/private-session-store.test.mjs
+!scripts/device-login.test.mjs
+!scripts/device-registry.test.mjs
+!scripts/proxy-chat-once.test.mjs
+!scripts/browser-login.test.mjs
+!scripts/proxy-chat-once.mjs

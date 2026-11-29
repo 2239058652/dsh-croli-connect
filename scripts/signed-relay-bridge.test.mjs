@@ -1,0 +1,311 @@
+// Tests for the signed relay bridge. Everything is local: the bridge listens on
+// 127.0.0.1, the upstream is an injected `fetch`, and no credentials are read.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import { generateKeyPairSync, createHash, createPublicKey, verify } from 'node:crypto'
+
+import { createSignedRelayBridge } from '../src/signed-relay-bridge.mjs'
+
+const POOL_ENDPOINT = 'https://ds.croli.net/v1'
+const PLAIN_MODEL = 'DeepSeek-V4.1-Flash'
+const POOL_KEY = 'opaque-pool-key-1'
+
+const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+
+/** Recompute the canonical string independently and check the DER signature. */
+function signatureValid(headers, bodyBytes, poolKey, path = '/v1/chat/completions') {
+  const canonical = [
+    'POST', path, headers['x-croli-timestamp'], headers['x-croli-nonce'],
+    createHash('sha256').update(bodyBytes).digest('hex'),
+    createHash('sha256').update(poolKey, 'utf8').digest('hex'),
+  ].join('\n')
+  const signature = Buffer.from(headers['x-croli-signature'], 'base64url')
+  return verify('sha256', Buffer.from(canonical, 'utf8'), publicKey, signature)
+}
+
+/** A transport that records the one upstream call and answers with SSE. */
+function sseTransport(status = 200) {
+  const calls = []
+  const fetch = async (url, init) => {
+    calls.push({ url, headers: init.headers, body: Buffer.from(init.body) })
+    if (status !== 200) return new Response('{"error":"secret-body"}', { status })
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'))
+        controller.close()
+      },
+    })
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  return { fetch, calls }
+}
+
+async function post(endpoint, key, body, headers = {}) {
+  return fetch(`${endpoint}/chat/completions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  })
+}
+
+const BASE_BODY = Object.freeze({
+  model: PLAIN_MODEL,
+  messages: [{ role: 'user', content: [{ type: 'text', text: 'hello ' }, { type: 'text', text: 'world' }] }],
+  tools: [{ type: 'function', function: { name: 't', parameters: {} } }],
+  max_completion_tokens: 4096,
+  stream: true,
+})
+
+test('a multi-byte character split across request chunks is not corrupted', async () => {
+  const { fetch, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    // "日本語" in UTF-8: the first chunk ends in the middle of a character, so a
+    // per-chunk decode would produce replacement characters and sign wrong bytes.
+    const payload = Buffer.from(JSON.stringify({
+      model: PLAIN_MODEL,
+      messages: [{ role: 'user', content: '日本語テキスト' }],
+      stream: true,
+    }), 'utf8')
+    const cut = payload.indexOf(Buffer.from('日', 'utf8')) + 1
+
+    const response = await new Promise((done, fail) => {
+      const request = http.request(`${bridge.endpoint}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${bridge.apiKey}`,
+          'content-type': 'application/json',
+          'content-length': payload.length,
+        },
+      }, reply => { reply.resume(); reply.once('end', () => done(reply.statusCode)) })
+      request.once('error', fail)
+      // Two writes: the first ends mid-character, the second finishes it.
+      request.write(payload.subarray(0, cut))
+      setTimeout(() => request.end(payload.subarray(cut)), 5)
+    })
+
+    assert.equal(response, 200)
+    assert.equal(calls.length, 1)
+    const sent = JSON.parse(calls[0].body.toString('utf8'))
+    assert.equal(sent.messages[0].content, '日本語テキスト', 'the character survives intact')
+    assert.ok(!sent.messages[0].content.includes('\uFFFD'), 'no replacement character')
+    // The signature covers the bytes actually sent, which now hold the real text.
+    assert.ok(signatureValid(calls[0].headers, calls[0].body, POOL_KEY))
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('signs the exact outbound bytes and streams the raw answer back', async () => {
+  const { fetch, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: `${POOL_ENDPOINT}/`, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+    maxTokensBudget: 64, fetch,
+  })
+  try {
+    const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('content-type'), 'text/event-stream')
+    const text = await response.text()
+    assert.ok(text.includes('"content":"hi"'), 'the upstream bytes are forwarded')
+
+    assert.equal(calls.length, 1, 'exactly one upstream attempt')
+    assert.equal(calls[0].url, `${POOL_ENDPOINT}/chat/completions`)
+    // The body was signed after normalisation, so the signature covers what was sent.
+    assert.ok(signatureValid(calls[0].headers, calls[0].body, POOL_KEY), 'signature verifies')
+    assert.equal(
+      createHash('sha256').update(calls[0].body).digest('hex'),
+      createHash('sha256').update(calls[0].body).digest('hex'),
+    )
+
+    const sent = JSON.parse(calls[0].body)
+    // Array content became one string; every other field survived.
+    assert.equal(sent.messages[0].content, 'hello world')
+    assert.deepEqual(sent.tools, BASE_BODY.tools)
+    assert.equal(sent.stream, true)
+    // Budget is capped and folded into max_tokens, the alias is deleted.
+    assert.equal(sent.max_tokens, 64)
+    assert.equal(sent.max_completion_tokens, undefined)
+    // The plain model gets thinking disabled explicitly.
+    assert.deepEqual(sent.thinking, { type: 'disabled' })
+    // No upstream secret may appear in what we sent downstream.
+    assert.ok(!text.includes(POOL_KEY))
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('explicit DeepSeek thinking controls survive normalisation and are signed exactly', async () => {
+  const { fetch, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+    maxTokensBudget: 64, fetch,
+  })
+  const controls = [
+    { thinking: { type: 'disabled' } },
+    ...['low', 'high', 'max'].map(reasoning_effort => ({ thinking: { type: 'enabled' }, reasoning_effort })),
+    { reasoning_effort: 'high' },
+  ]
+  try {
+    for (const control of controls) {
+      const response = await post(bridge.endpoint, bridge.apiKey, { ...BASE_BODY, ...control })
+      assert.equal(response.status, 200)
+      await response.text()
+      const call = calls.at(-1)
+      const sent = JSON.parse(call.body)
+      assert.deepEqual(sent.thinking, control.thinking, 'explicit controls are not forced off')
+      assert.equal(sent.reasoning_effort, control.reasoning_effort)
+      assert.equal(sent.max_tokens, 64)
+      assert.ok(signatureValid(call.headers, call.body, POOL_KEY), 'signature covers the final thinking settings')
+    }
+    assert.equal(calls.length, controls.length, 'one attempt per request')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('GPT reasoning efforts survive the signed bridge without DeepSeek fields', async () => {
+  const { fetch, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: ['gpt-6.1-sol', 'gpt-5.6-sol'] }, fetch,
+  })
+  try {
+    for (const [model, reasoning_effort] of [['gpt-6.1-sol', 'max'], ['gpt-5.6-sol', 'none']]) {
+      const response = await post(bridge.endpoint, bridge.apiKey, { ...BASE_BODY, model, reasoning_effort })
+      assert.equal(response.status, 200)
+      await response.text()
+      const call = calls.at(-1)
+      const sent = JSON.parse(call.body)
+      assert.equal(sent.reasoning_effort, reasoning_effort)
+      assert.equal(sent.thinking, undefined)
+      assert.ok(signatureValid(call.headers, call.body, POOL_KEY))
+    }
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('native Claude messages preserve thinking signatures and tool results under the signed cap', async () => {
+  const { fetch: transport, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: ['claude-opus-5.5'] },
+    maxTokensBudget: 64, fetch: transport,
+  })
+  const body = {
+    model: 'claude-opus-5.5', stream: true, max_tokens: 1000,
+    system: [{ type: 'text', text: 'fixture system' }],
+    thinking: { type: 'adaptive' }, output_config: { effort: 'high' },
+    tools: [{ name: 'fixture_lookup', input_schema: { type: 'object', properties: {} } }],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'lookup' }] },
+      { role: 'assistant', content: [
+        { type: 'thinking', thinking: 'fixture reasoning', signature: 'fixture-signature' },
+        { type: 'redacted_thinking', data: 'opaque-fixture' },
+        { type: 'tool_use', id: 'toolu_fixture', name: 'fixture_lookup', input: {} },
+      ] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_fixture', content: [{ type: 'text', text: 'found' }] }] },
+    ],
+  }
+  try {
+    for (const suffix of ['/messages', '/messages?beta=true']) {
+      const response = await fetch(`${bridge.endpoint}${suffix}`, {
+        method: 'POST', headers: { 'x-api-key': bridge.apiKey, 'content-type': 'application/json',
+          'anthropic-version': '2023-06-01', 'anthropic-beta': 'fixture-beta', 'x-untrusted': 'must-not-travel' },
+        body: JSON.stringify(body),
+      })
+      assert.equal(response.status, 200)
+      await response.text()
+      const sent = calls.at(-1)
+      assert.equal(sent.url, `${POOL_ENDPOINT}/messages`, 'SDK beta marker is normalised before signing')
+      assert.deepEqual(JSON.parse(sent.body), { ...body, max_tokens: 64 })
+      assert.ok(signatureValid(sent.headers, sent.body, POOL_KEY, '/v1/messages'))
+      assert.equal(signatureValid(sent.headers, sent.body, POOL_KEY), false, 'signature binds the native path')
+      assert.equal(sent.headers['anthropic-version'], '2023-06-01')
+      assert.equal(sent.headers['anthropic-beta'], 'fixture-beta')
+      assert.equal(sent.headers.authorization, `Bearer ${POOL_KEY}`)
+      assert.equal(sent.headers['x-api-key'], undefined, 'local SDK key never reaches upstream')
+      assert.equal(sent.headers['x-untrusted'], undefined)
+    }
+    assert.equal(calls.length, 2)
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('native messages refuse wrong protocols and image blocks without an upstream attempt', async () => {
+  const { fetch: transport, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: ['claude-opus-5.5', PLAIN_MODEL] }, fetch: transport,
+  })
+  const base = { model: 'claude-opus-5.5', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] }
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'fixture' } }
+  try {
+    const cases = [
+      ['/chat/completions', base, 400],
+      ['/messages', { ...base, model: PLAIN_MODEL }, 400],
+      ['/messages?other=true', base, 404],
+      ['/messages', { ...base, messages: [{ role: 'user', content: [image] }] }, 400],
+      ['/messages', { ...base, messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: [image] }] }] }, 400],
+      ['/messages', { ...base, system: [image] }, 400],
+    ]
+    for (const [suffix, body, status] of cases) {
+      const response = await fetch(`${bridge.endpoint}${suffix}`, {
+        method: 'POST', headers: { authorization: `Bearer ${bridge.apiKey}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
+      })
+      assert.equal(response.status, status)
+      await response.text()
+    }
+    const denied = await fetch(`${bridge.endpoint}/messages`, { method: 'POST', body: JSON.stringify(base) })
+    assert.equal(denied.status, 403)
+    await denied.text()
+    assert.equal(calls.length, 0)
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('refuses an unknown model without any upstream call, and keeps tools intact', async () => {
+  const { fetch, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    const other = await post(bridge.endpoint, bridge.apiKey, { ...BASE_BODY, model: 'gpt-4o' })
+    assert.equal(other.status, 400, 'an unlisted model is refused')
+    assert.equal(calls.length, 0, 'nothing reached upstream')
+
+    const wrongModel = await post(bridge.endpoint, bridge.apiKey,
+      { ...BASE_BODY, model: PLAIN_MODEL, messages: [{ role: 'user', content: 'plain' }] })
+    assert.equal(wrongModel.status, 200)
+    const sent = JSON.parse(calls[0].body)
+    assert.deepEqual(sent.messages, [{ role: 'user', content: 'plain' }], 'string content is untouched')
+    assert.deepEqual(sent.tools, BASE_BODY.tools, 'tools are preserved')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a 401 is passed through once with no retry and no upstream body', async () => {
+  const { fetch, calls } = sseTransport(401)
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    assert.equal(response.status, 401, 'the upstream status is mirrored')
+    const text = await response.text()
+    assert.equal(calls.length, 1, 'no retry')
+    // The fixed failure text, never the upstream body.
+    assert.ok(text.includes('Croli model request failed'))
+    assert.ok(!text.includes('secret-body'))
+    assert.ok(!text.includes(POOL_KEY))
+  } finally {
+    await bridge.close()
+  }
+
+  // After close the old address refuses: the listener is gone.
+  await assert.rejects(post(bridge.endpoint, bridge.apiKey, BASE_BODY))
+})

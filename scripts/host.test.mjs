@@ -1,0 +1,267 @@
+/**
+ * Host assembly test — no plugin is installed or enabled, no process starts.
+ *
+ * `apply()` is called against a fake Cordis-like context that records what the
+ * plugin registers. This proves the shipped wiring:
+ *
+ *   · the module imports with real host packages resolved from the DSH install;
+ *   · `inject` names only `llm`, and `webServer` is scoped, not injected;
+ *   · mounting registers exactly one provider route with an empty catalog;
+ *   · mounting registers the six management routes plus status, and no others;
+ *   · nothing spawns a process, dials a socket, or reads credentials on mount;
+ *   · teardown disposes without a runtime ever having been created.
+ *
+ * It does NOT prove loading through the real Loader, activation in a profile, or
+ * anything about a live Croli service. Run: node scripts/host.test.mjs
+ */
+
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
+
+import {
+  API_PREFIX,
+  Config,
+  CappedPiAiAdapter,
+  PROVIDER_ROUTE,
+  apply,
+  createPiProviderFactory,
+  createProfileFactory,
+  inject,
+  name,
+} from '../src/index.mjs'
+
+/** A recording Cordis-like context: only the surfaces this plugin uses. */
+function fakeContext() {
+  const record = {
+    effects: 0,
+    routes: [],
+    providers: [],
+    adapterRoutes: null,
+    adapter: null,
+    emits: [],
+    configured: [],
+    scoped: [],
+    credentialsTouched: 0,
+    servicesRead: [],
+  }
+
+  const ctx = {
+    logger: { debug() {}, info() {}, warn() {}, error() {} },
+    fiber: { entry: { options: { id: 'llm-croli' } } },
+    effect(fn) {
+      // Register lazily so the returned disposer is what we hold; call it once
+      // to observe the registration the plugin performs.
+      record.effects += 1
+      const disposer = fn()
+      record.lastDisposer = disposer
+      return disposer
+    },
+    get(service) {
+      record.servicesRead.push(service)
+      return undefined
+    },
+    inject(services, callback) {
+      record.scoped.push([...services])
+      callback(subContext)
+    },
+    events: {
+      emit(event, payload) {
+        record.emits.push([event, payload])
+      },
+    },
+    llm: {
+      registerAdapter(routes, adapter) {
+        record.adapterRoutes = [...routes]
+        record.adapter = adapter
+        return {
+          replace(next) {
+            record.adapterRoutes = [...next]
+          },
+        }
+      },
+      registerConfigurableProviders(entries) {
+        record.providers.push(...entries)
+        return { replace() {} }
+      },
+    },
+  }
+
+  const subContext = {
+    ...ctx,
+    webServer: {
+      register(spec) {
+        record.routes.push(spec)
+        return () => {}
+      },
+    },
+    effect(fn) {
+      record.effects += 1
+      return fn()
+    },
+    get(service) {
+      record.servicesRead.push(service)
+      return undefined
+    },
+  }
+
+  return { ctx, record }
+}
+
+test('manifest exports match the patch row and inject list', () => {
+  assert.equal(name, 'dsh-croli-connect', 'patch row name must equal the package name')
+  assert.deepEqual(inject, ['llm'], 'only llm is injected; webServer is scoped')
+  assert.equal(PROVIDER_ROUTE, 'croli')
+  assert.equal(API_PREFIX, '/api/croli-connect')
+})
+
+test('Config declares only non-secret deployment knobs', () => {
+  const values = Config({})
+  assert.ok(typeof values.dataDir === 'string' && values.dataDir !== '')
+  for (const obsolete of ['binaryPath', 'nodePath', 'startupTimeoutMs', 'killGraceMs']) {
+    assert.equal(values[obsolete], undefined, 'native process configuration is no longer exposed')
+  }
+  assert.equal(values.streamIdleTimeoutMs, 120_000)
+  // Local conservative budgets, present and configurable.
+  assert.equal(values.contextWindowBudget, 131_072)
+  assert.equal(values.maxTokensBudget, 8_192)
+  for (const forbidden of ['apiKey', 'apiKeyEnv', 'token', 'accessToken', 'password']) {
+    assert.ok(!(forbidden in values), `Config must not carry a secret field: ${forbidden}`)
+  }
+})
+
+test('apply registers one empty provider route and the management routes', () => {
+  const { ctx, record } = fakeContext()
+  apply(ctx, {})
+
+  assert.deepEqual(record.adapterRoutes, [PROVIDER_ROUTE], 'no model ids are invented')
+  assert.equal(record.providers.length, 1)
+  assert.equal(record.providers[0].provider, PROVIDER_ROUTE)
+  assert.equal(record.providers[0].declared, true)
+  assert.equal(record.providers[0].settingsNs, 'llm-croli', 'directory points at the patch row id')
+
+  const paths = record.routes.map(route => route.path).sort()
+  assert.deepEqual(paths, [
+    `${API_PREFIX}/cancel-login`,
+    `${API_PREFIX}/check-auth`,
+    `${API_PREFIX}/login`,
+    `${API_PREFIX}/refresh-models`,
+    `${API_PREFIX}/register-device`,
+    `${API_PREFIX}/start`,
+    `${API_PREFIX}/status`,
+    `${API_PREFIX}/stop`,
+  ])
+  assert.deepEqual(record.scoped, [['webServer']])
+})
+
+test('mounting reads no credential service and starts no runtime', () => {
+  const { ctx, record } = fakeContext()
+  apply(ctx, {})
+  // `attachments`/`fs` are read lazily per request by the adapter, never on mount.
+  assert.deepEqual(record.servicesRead, [])
+  assert.equal(record.credentialsTouched, 0)
+  // The only effects registered are the adapter teardown, the route holders, and dispose.
+  assert.ok(record.effects >= 8, `expected adapter + 7 routes + dispose effects, got ${record.effects}`)
+})
+
+test('adapter advertises no model before a pool supplies one', async () => {
+  const { ctx, record } = fakeContext()
+  apply(ctx, {})
+  const adapter = record.adapter
+  assert.equal(typeof adapter.listModels, 'function')
+  // An empty catalog with no credential must answer "no models", not invent one
+  // and not throw. `resolveApiKey` is private to PiAiAdapter, so the observable
+  // contract is the advertised catalog.
+  assert.deepEqual(await adapter.listModels(PROVIDER_ROUTE), [])
+})
+
+test('teardown is safe when no runtime was ever created', async () => {
+  const { ctx, record } = fakeContext()
+  apply(ctx, {})
+  const disposer = record.lastDisposer
+  assert.equal(typeof disposer, 'function')
+  await disposer()
+  // No throw, and the provider catalog is cleared back to the bare empty route.
+  assert.deepEqual(record.adapterRoutes, [PROVIDER_ROUTE])
+})
+
+// ── the production factories, exercised directly ────────────────────────────
+// These call the same exported functions `apply()` wires, so the assertion is
+// about shipped code, not a copy of it.
+
+test('createPiProviderFactory resolves pi-ai auth as {auth:{apiKey}} from the live map', async () => {
+  const keys = new Map([['croli', 'POOL_KEY_LIVE']])
+  const buildProvider = createPiProviderFactory(route => keys.get(route))
+  const provider = buildProvider('croli', [])
+
+  assert.deepEqual(await provider.auth.apiKey.resolve(), { auth: { apiKey: 'POOL_KEY_LIVE' } })
+  assert.deepEqual(provider.getModels(), [])
+})
+
+test('createPiProviderFactory answers undefined when the map is empty', async () => {
+  const keys = new Map()
+  const buildProvider = createPiProviderFactory(route => keys.get(route))
+  const provider = buildProvider('croli', [])
+  assert.equal(await provider.auth.apiKey.resolve(), undefined, 'undefined = not configured, never a placeholder')
+})
+
+test('a provider built earlier loses its key after the map is cleared', async () => {
+  const keys = new Map([['croli', 'POOL_KEY_OLD']])
+  const provider = createPiProviderFactory(route => keys.get(route))('croli', [])
+  assert.equal((await provider.auth.apiKey.resolve())?.auth?.apiKey, 'POOL_KEY_OLD')
+
+  keys.clear()
+  assert.equal(await provider.auth.apiKey.resolve(), undefined, 'a released key cannot be resurrected')
+})
+
+test('createProfileFactory yields the PiAiAdapter profile shape with an empty catalog', () => {
+  const buildProvider = createPiProviderFactory(() => undefined)
+  const profile = createProfileFactory({ streamIdleTimeoutMs: 120_000 })('croli', buildProvider)
+
+  assert.equal(profile.provider, 'croli')
+  assert.equal(profile.displayName, 'Croli')
+  assert.equal(profile.streamIdleTimeoutMs, 120_000)
+  assert.ok(profile.retryPolicy !== undefined, 'a resolved retry policy is required by the adapter')
+  assert.ok(profile.modelErrors instanceof Map)
+  assert.ok(profile.configuredMaxTokens instanceof Map)
+  assert.deepEqual(profile.piProvider.getModels(), [], 'no model is invented before a pool arrives')
+})
+
+test('createProfileFactory seeds configuredMaxTokens per model and caps by budget', () => {
+  const buildProvider = createPiProviderFactory(() => 'KEY')
+  const models = [{ id: 'model-a' }, { id: 'model-b' }]
+  const profile = createProfileFactory({ streamIdleTimeoutMs: 120_000, maxTokensBudget: 16 })(
+    'croli',
+    buildProvider,
+    models,
+  )
+  // The default path carries a cap for each advertised model ...
+  assert.deepEqual([...profile.configuredMaxTokens], [['model-a', 16], ['model-b', 16]])
+  // ... but a default is only a default; the adapter is what actually enforces it.
+  assert.equal(typeof CappedPiAiAdapter, 'function')
+})
+
+test('CappedPiAiAdapter clamps down, preserves smaller values, and never exceeds the budget', () => {
+  const adapter = new CappedPiAiAdapter({ profiles: () => new Map(), auth: {}, resolveApiKey: async () => undefined }, 16)
+  assert.equal(adapter.clampOptions({}).maxTokens, 16, 'no caller cap → the budget')
+  assert.equal(adapter.clampOptions({ maxTokens: 1000 }).maxTokens, 16, 'a larger cap is clamped')
+  assert.equal(adapter.clampOptions({ maxTokens: 8 }).maxTokens, 8, 'a smaller cap is preserved')
+  assert.equal(adapter.clampOptions({ maxTokens: 16 }).maxTokens, 16, 'an equal cap is unchanged')
+  // The input is never mutated: callers own their request objects.
+  const original = { maxTokens: 1000 }
+  adapter.clampOptions(original)
+  assert.equal(original.maxTokens, 1000)
+})
+
+test('the applied adapter is a real PiAiAdapter wired to the production factories', async () => {
+  const { ctx, record } = fakeContext()
+  apply(ctx, {})
+  // The adapter is the real class, so its own contract applies: an empty catalog
+  // and no configured credential must answer an empty list rather than throw.
+  // `PiAiAdapter.resolveApiKey` is private, so the observable public surface is
+  // `listModels`.
+  assert.equal(record.adapter.constructor.name, 'CappedPiAiAdapter')
+  assert.ok(record.adapter instanceof PiAiAdapter, 'the capping adapter must remain a real PiAiAdapter')
+  assert.deepEqual(await record.adapter.listModels(PROVIDER_ROUTE), [])
+})

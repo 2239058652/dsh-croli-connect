@@ -1,0 +1,39 @@
+{
+  "name": "dsh-croli-connect",
+  "displayName": "DSH Croli Connect",
+  "description": "使用纯 JavaScript 独立登录、设备签名和会话续期接入 Croli 模型；无需 Croli 客户端或原生 EXE",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./client": "./client/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "client",
+    "locale",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node scripts/controller.test.mjs && node scripts/host.test.mjs && node scripts/provider-stream.test.mjs && node scripts/device-signing.test.mjs && node scripts/device-registration.test.mjs && node scripts/native-relay-client.test.mjs && node scripts/signed-relay-bridge.test.mjs && node scripts/direct-session.test.mjs && node scripts/private-session-store.test.mjs && node scripts/device-login.test.mjs && node scripts/device-registry.test.mjs && node scripts/proxy-chat-once.test.mjs && node scripts/browser-login.test.mjs",
+    "test:controller": "node scripts/controller.test.mjs",
+    "test:host": "node scripts/host.test.mjs"
+  },
+  "license": "UNLICENSED",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
+    }
+  }
+}
