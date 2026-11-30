@@ -284,8 +284,14 @@ window.__ModuleLoader__.load({
     }
 
     function normalizeAccount(record) {
+      // Task ids arrive as numbers from the live service (and as strings from some
+      // fixtures); both are valid and are kept in their original type, exactly as
+      // the Host passes them back to `POST /check-in`. Filtering on `string` here
+      // silently emptied the list and hid the check-in button.
+      const usableId = value => (Number.isSafeInteger(value) && value >= 0)
+        || (typeof value === 'string' && value.length > 0 && value.length <= 128)
       const tasks = Array.isArray(record.checkinTasks)
-        ? record.checkinTasks.filter(task => task !== null && typeof task === 'object' && typeof task.id === 'string')
+        ? record.checkinTasks.filter(task => task !== null && typeof task === 'object' && usableId(task.id))
           .map(task => ({
             id: task.id,
             progress: Number.isFinite(task.progress) ? task.progress : 0,
@@ -311,12 +317,33 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * A token budget, abbreviated because those numbers are large and approximate.
+     *
+     * Only for capacity figures (context/output windows). Balances and credits use
+     * `formatCredits`: rounding those loses information the user is checking.
+     */
     function compactNumber(value) {
       if (!Number.isFinite(value)) return '—'
-      // 与 meoo / officeace 一致：千位向上取整成 K，百万成 M。
       if (value >= 1000000) return Math.round(value / 1000000) + 'M'
       if (value >= 1000) return Math.round(value / 1000) + 'K'
       return String(value)
+    }
+
+    /**
+     * An exact credit amount: grouped digits, no rounding, no unit suffix.
+     *
+     * A balance is a number the user reconciles against the service, so `10000`
+     * must read as `10,000` rather than the lossy `10K`.
+     */
+    function formatCredits(value) {
+      if (!Number.isFinite(value)) return '—'
+      // Keep genuine fractions (a service may report decimals) but drop trailing
+      // zeros so a whole number never renders as `10,000.00`.
+      const rounded = Math.round(value * 100) / 100
+      return Number.isInteger(rounded)
+        ? rounded.toLocaleString('zh-CN', { maximumFractionDigits: 0 })
+        : rounded.toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })
     }
 
     function formatDate(value) {
@@ -373,7 +400,7 @@ window.__ModuleLoader__.load({
       const anyBusy = busy !== null
       const balance = loading && account === null
         ? '读取中…'
-        : account === null || account.balance === null ? '未查询' : compactNumber(account.balance)
+        : account === null || account.balance === null ? '未查询' : formatCredits(account.balance)
       const trial = account === null ? null : account.trial
       const tasks = account === null ? [] : account.checkinTasks
       // 余额与签到是两次独立查询：各报各的失败，一个坏了不牵连另一个。
@@ -404,13 +431,13 @@ window.__ModuleLoader__.load({
           { style: ROW },
           h(Detail, { label: '余额', value: balance }),
           trial !== null && trial.active
-            ? h(Detail, { label: '体验额度', value: trial.remainingCredits === null ? '未知' : compactNumber(trial.remainingCredits) })
+            ? h(Detail, { label: '体验额度', value: trial.remainingCredits === null ? '未知' : formatCredits(trial.remainingCredits) })
             : null,
           trial !== null && trial.active && trial.nextResetAt !== null
             ? h(Detail, { label: '下次重置', value: formatDate(trial.nextResetAt) })
             : null,
           account !== null && account.updatedAt !== null
-            ? h('span', { style: META }, '更新于 ' + formatDate(account.updatedAt))
+            ? h('span', { style: META }, '更新于 ' + formatDate(account.updatedAt) + '（上次查询的结果，非实时）')
             : null,
         ),
         tasks.length === 0
@@ -425,16 +452,18 @@ window.__ModuleLoader__.load({
               'div',
               { style: LIST },
               tasks.map(task => {
-                const progress = task.target === null ? '' : ' 进度 ' + compactNumber(task.progress) + '/' + compactNumber(task.target)
+                // 进度是次数（如 1/1），不是容量：不缩写。
+                const progress = task.target === null ? '' : ' 进度 ' + formatCredits(task.progress) + '/' + formatCredits(task.target)
                 const canCheckIn = task.available === true && task.checkedIn !== true
                 return h(
                   'div',
-                  { key: task.id, style: LIST_ROW },
+                  // 数字 id `1` 与字符串 id `"1"` 必须是两行：key 带上类型前缀。
+                  { key: typeof task.id + ':' + task.id, style: LIST_ROW },
                   h(
                     'span',
                     { style: ROW_MAIN },
                     h('span', { style: VALUE }, task.checkedIn ? '已签到' : '签到任务'),
-                    h('span', { style: META, title: task.id }, progress === '' ? String(task.id) : progress.trim()),
+                    h('span', { style: META, title: String(task.id) }, progress === '' ? String(task.id) : progress.trim()),
                   ),
                   h(
                     'button',
@@ -742,7 +771,7 @@ window.__ModuleLoader__.load({
             return
           }
           const awarded = Number.isFinite(record.creditsAwarded) ? record.creditsAwarded : 0
-          setNotice('签到成功' + (awarded > 0 ? '，获得 ' + compactNumber(awarded) + ' 积分' : ''))
+          setNotice('签到成功' + (awarded > 0 ? '，获得 ' + formatCredits(awarded) + ' 积分' : ''))
           if (record.account !== null && typeof record.account === 'object') {
             const next = normalizeAccount(record.account)
             setAccount(next)

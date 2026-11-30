@@ -51,6 +51,7 @@ import { DeviceRegistry } from './device-registry.mjs'
 import { PrivateSessionStore } from './private-session-store.mjs'
 import { DirectSession } from './direct-session.mjs'
 import { ModelPreferences } from './model-preferences.mjs'
+import { AccountCache } from './account-cache.mjs'
 import { CroliAccount } from './croli-account.mjs'
 import {
   API_PREFIX,
@@ -331,6 +332,9 @@ export function apply(ctx, config = {}) {
     authClient,
     registerDevice: () => deviceRegistry.register(),
     modelPreferences: new ModelPreferences({ dataDir: settings.dataDir }),
+    // Display-only cache of the last numbers obtained; read at startup, written
+    // after an explicit refresh or a successful check-in.
+    accountCache: new AccountCache({ dataDir: settings.dataDir }),
     accountClient: new CroliAccount({
       identityProvider: async () => ({ accessToken: (await sessionStore.getSession()).access_token }),
     }),

@@ -363,7 +363,29 @@ export function createCroliController(options) {
   let catalog = []
   let disabledModels = new Set()
   const emptyAccount = () => ({ balance: null, trial: null, checkinTasks: [], updatedAt: null, error: null, checkinError: null })
-  let accountSnapshot = emptyAccount()
+  /**
+   * Start from the last known numbers so a restart is not a blank card.
+   *
+   * This is a pure file read: no session check, no network, no ordering problem
+   * with sign-in. The cached numbers are stale by definition, which is why the
+   * card always shows their `updatedAt` alongside them.
+   */
+  const readAccountCache = () => {
+    try {
+      return options.accountCache?.read?.() ?? null
+    } catch {
+      // The cache is a display convenience; a broken one must never stop the
+      // controller from being constructed.
+      return null
+    }
+  }
+  const cachedAccount = readAccountCache()
+  /** The cached numbers again, for paths that drop the live ones. */
+  const cachedSnapshotOf = () => {
+    const stored = readAccountCache() ?? cachedAccount
+    return stored === null ? emptyAccount() : { ...emptyAccount(), ...stored }
+  }
+  let accountSnapshot = cachedSnapshotOf()
 
   function account() {
     return { ...accountSnapshot, trial: accountSnapshot.trial ? { ...accountSnapshot.trial } : null,
@@ -388,19 +410,27 @@ export function createCroliController(options) {
     if (disposed || directGeneration !== generation) throw Object.assign(new Error('runtime changed'), { code: 'runtime_changed' })
     const balanceCode = balance.status === 'rejected' ? errorCodeOf(balance.reason) : null
     const tasksCode = tasks.status === 'rejected' ? errorCodeOf(tasks.reason) : null
+    // Both halves failed: keep whatever is on screen (cached or previously read)
+    // and only report the codes. Blanking the numbers here would turn a transient
+    // network failure into "your balance is gone", which is worse than stale data.
+    if (balance.status === 'rejected' && tasks.status === 'rejected') {
+      accountSnapshot = { ...accountSnapshot, error: balanceCode, checkinError: tasksCode }
+      throw Object.assign(new Error('account refresh failed'), { code: balanceCode })
+    }
+    // Field-by-field: a half that failed keeps its previous value. Replacing it
+    // with `null` would report "balance unknown" just because one of the two reads
+    // blipped, wiping a number the user was looking at.
     accountSnapshot = {
-      balance: balance.status === 'fulfilled' ? balance.value.balance : null,
-      trial: balance.status === 'fulfilled' ? balance.value.trial : null,
-      checkinTasks: tasks.status === 'fulfilled' ? tasks.value.tasks : [],
-      updatedAt: balance.status === 'fulfilled' || tasks.status === 'fulfilled' ? new Date().toISOString() : null,
+      balance: balance.status === 'fulfilled' ? balance.value.balance : accountSnapshot.balance,
+      trial: balance.status === 'fulfilled' ? balance.value.trial : accountSnapshot.trial,
+      checkinTasks: tasks.status === 'fulfilled' ? tasks.value.tasks : accountSnapshot.checkinTasks,
+      updatedAt: new Date().toISOString(),
       error: balanceCode,
       checkinError: tasksCode,
     }
-    // Only a refresh that produced nothing is an action failure; a partial result
-    // is returned as success and the card reports the half that failed.
-    if (balance.status === 'rejected' && tasks.status === 'rejected') {
-      throw Object.assign(new Error('account refresh failed'), { code: balanceCode })
-    }
+    // Persist only numbers this refresh actually obtained. A write failure is not
+    // an account failure: the session already holds the values in memory.
+    try { options.accountCache?.save?.(accountSnapshot) } catch { /* cache is best-effort */ }
     return account()
   }
 
@@ -534,7 +564,9 @@ export function createCroliController(options) {
       auth = emptyAuth()
       directEnabled = false
       directGeneration += 1
-      accountSnapshot = emptyAccount()
+      // Disconnecting drops the live values, but the numbers last obtained are
+      // still true as of `updatedAt`; keep showing them rather than going blank.
+      accountSnapshot = cachedSnapshotOf()
       clearPool()
       try {
         try { await authClient?.cancelLogin() }
@@ -597,10 +629,19 @@ export function createCroliController(options) {
       const generation = directGeneration
       const result = await options.accountClient.checkIn(body?.taskId)
       if (!disposed && generation === directGeneration) {
+        // Mark the task locally first so the card is correct even if the follow-up
+        // read fails. Both id and taskId come off the wire, so compare by type too.
         accountSnapshot.checkinTasks = accountSnapshot.checkinTasks.map(task => task.id === body.taskId
           ? { ...task, checkedIn: true, available: false, progress: task.target } : task)
-        try { await refreshAccountInfo() } catch (error) {
-          if (!disposed && generation === directGeneration) accountSnapshot.error = errorCodeOf(error)
+        try {
+          // A successful refresh replaces the snapshot and writes the cache, which
+          // also covers the credits the check-in just awarded.
+          await refreshAccountInfo()
+        } catch (error) {
+          // `refreshAccountInfo` already recorded both error channels before it
+          // threw, so there is nothing to re-label here: this only logs. The POST
+          // itself succeeded and stays successful.
+          logger?.debug?.(`dsh-croli-connect: account refresh after check-in skipped: ${errorCodeOf(error)}`)
         }
       }
       // A completed POST stays successful even if the following read fails.
@@ -732,6 +773,12 @@ export function createCroliController(options) {
       }
       applyPool(entries)
       directEnabled = true
+      // Balance refresh runs only after the session was confirmed signed in and the
+      // pool was published, so it can never race the sign-in flow or fire on a
+      // first-run machine with nothing to authenticate. It is deliberately not
+      // awaited: startup must not wait on the account service, and a failure here
+      // leaves the cached numbers on screen untouched.
+      void refreshAccountQuietly(generation)
       return { restored: true }
     } catch (error) {
       // A first-run machine has no device file yet, and registering one is an
@@ -741,6 +788,28 @@ export function createCroliController(options) {
       return { restored: false, code }
     } finally {
       if (inFlight === 'restore') inFlight = null
+    }
+  }
+
+  /**
+   * Refresh the account in the background after a successful startup restore.
+   *
+   * Order is the whole point: this is only ever called once `auth.authenticated`
+   * is already true and the model pool has been published, so the account client
+   * cannot be asked to fetch before the session exists. Nothing is awaited, no
+   * error is surfaced, and the check-in action is never triggered.
+   *
+   * @param {number} generation the direct generation this restore belongs to
+   */
+  async function refreshAccountQuietly(generation) {
+    if (!options.accountClient) return
+    try {
+      await refreshAccountInfo()
+    } catch (error) {
+      // Silent by design: the cached numbers stay on screen and the card keeps its
+      // manual refresh button. No retry — the user can always press it.
+      if (disposed || generation !== directGeneration) return
+      logger?.debug?.(`dsh-croli-connect: startup account refresh skipped: ${errorCodeOf(error)}`)
     }
   }
 
@@ -755,7 +824,7 @@ export function createCroliController(options) {
     disposed = true
     directEnabled = false
     directGeneration += 1
-    accountSnapshot = emptyAccount()
+    accountSnapshot = cachedSnapshotOf()
     const native = runtime
     runtime = null
     client = null

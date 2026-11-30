@@ -130,7 +130,7 @@ const SETTINGS = Object.freeze({
  *
  * @param {{ ready?: boolean, pool?: object[], onEmit?: () => void, onReplace?: () => void }} [options]
  */
-function harness({ ready = false, pool, onEmit, onReplace, modelSource, authClient, modelPreferences, accountClient } = {}) {
+function harness({ ready = false, pool, onEmit, onReplace, modelSource, authClient, modelPreferences, accountClient, accountCache } = {}) {
   const runtime = fakeRuntime({ ready })
   const client = fakeClient({ pool })
   const registry = { routes: [], emits: [], replaces: [], lastAdapter: null, providers: [] }
@@ -178,6 +178,7 @@ function harness({ ready = false, pool, onEmit, onReplace, modelSource, authClie
     modelSource,
     modelPreferences,
     accountClient,
+    accountCache,
   })
   return { controller, runtime, client, registry, modelsByRoute }
 }
@@ -935,6 +936,206 @@ test('a completed check-in remains successful when the subsequent account read f
   assert.equal(result.payload.account.checkinTasks[0].checkedIn, true)
   assert.equal(submissions, 1)
   assert.ok(!JSON.stringify(result).includes('SECRET'))
+})
+
+test('a stored account snapshot is shown on startup without any request', async t => {
+  let calls = 0
+  const accountCache = {
+    read: () => ({
+      balance: 7777,
+      trial: { active: true, remainingCredits: 100, nextResetAt: null },
+      checkinTasks: [],
+      updatedAt: '2026-11-29T13:00:00.000Z',
+    }),
+    save: () => true,
+  }
+  const { controller } = harness({
+    accountClient: {
+      async getBalance() { calls += 1; return { balance: 1, trial: null } },
+      async getCheckinTasks() { calls += 1; return { tasks: [] } },
+    },
+    accountCache,
+  })
+  t.after(() => controller.dispose())
+  // The card has numbers immediately, and nothing was fetched to get them: the
+  // startup path only reads a file, so it cannot race the sign-in flow.
+  assert.equal(controller.account().balance, 7777)
+  assert.equal(controller.account().updatedAt, '2026-11-29T13:00:00.000Z')
+  assert.equal(calls, 0, 'startup reads the file only')
+})
+
+test('a successful refresh writes the numbers it obtained', async t => {
+  const saved = []
+  const { controller } = harness({
+    accountClient: {
+      async getBalance() { return { balance: 12345, trial: null } },
+      async getCheckinTasks() { return { tasks: [] } },
+    },
+    accountCache: { read: () => null, save: snapshot => { saved.push({ ...snapshot }); return true } },
+  })
+  t.after(() => controller.dispose())
+  const result = await controller.run('refreshAccount')
+  assert.equal(result.status, 200)
+  assert.equal(saved.length, 1)
+  assert.equal(saved[0].balance, 12345)
+  assert.ok(typeof saved[0].updatedAt === 'string')
+})
+
+test('a failed refresh does not overwrite the stored snapshot', async t => {
+  let writes = 0
+  const { controller } = harness({
+    accountClient: {
+      async getBalance() { throw Object.assign(new Error('a'), { code: 'transport_error' }) },
+      async getCheckinTasks() { throw Object.assign(new Error('b'), { code: 'invalid_response' }) },
+    },
+    accountCache: { read: () => null, save: () => { writes += 1; return true } },
+  })
+  t.after(() => controller.dispose())
+  const result = await controller.run('refreshAccount')
+  assert.equal(result.status, 502)
+  assert.equal(writes, 0, 'nothing worth storing')
+})
+
+test('a cache write failure never fails the refresh that produced the numbers', async t => {
+  const { controller } = harness({
+    accountClient: {
+      async getBalance() { return { balance: 999, trial: null } },
+      async getCheckinTasks() { return { tasks: [] } },
+    },
+    accountCache: { read: () => null, save: () => false },
+  })
+  t.after(() => controller.dispose())
+  const result = await controller.run('refreshAccount')
+  assert.equal(result.status, 200)
+  assert.equal(result.payload.account.balance, 999, 'the session keeps what it just read')
+})
+
+test('disconnecting keeps showing the last known numbers instead of blanking them', async t => {
+  const { controller } = harness({
+    accountCache: {
+      read: () => ({ balance: 555, trial: null, checkinTasks: [], updatedAt: '2026-11-29T13:00:00.000Z' }),
+      save: () => true,
+    },
+  })
+  t.after(() => controller.dispose())
+  await controller.run('stop')
+  assert.equal(controller.account().balance, 555, 'the cached numbers survive a disconnect')
+})
+
+test('startup restore refreshes the account only after the session is confirmed', async t => {
+  const order = []
+  const { controller } = harness({
+    authClient: {
+      async authStatus() { order.push('auth'); return { configured: true, authenticated: true, pending: false } },
+      async cancelLogin() {},
+      async dispose() {},
+    },
+    modelSource: {
+      async refresh() { order.push('pool'); return FIXTURE_POOL },
+      async close() {},
+      async dispose() {},
+    },
+    accountClient: {
+      async getBalance() { order.push('balance'); return { balance: 4321, trial: null } },
+      async getCheckinTasks() { order.push('tasks'); return { tasks: [] } },
+    },
+    accountCache: { read: () => null, save: () => true },
+  })
+  t.after(() => controller.dispose())
+  assert.deepEqual(await controller.restore(), { restored: true })
+  // The background refresh is not awaited by `restore`, so wait for it to land.
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  // Sign-in is confirmed first, then the pool, and only then the account: the
+  // account client must never be asked before there is a session to use.
+  assert.deepEqual(order, ['auth', 'pool', 'balance', 'tasks'])
+  assert.equal(controller.account().balance, 4321)
+})
+
+test('startup restore never touches the account when no session is stored', async t => {
+  let accountCalls = 0
+  const { controller } = harness({
+    authClient: {
+      async authStatus() { return { configured: false, authenticated: false, pending: false } },
+      async cancelLogin() {},
+      async dispose() {},
+    },
+    modelSource: { async refresh() { return FIXTURE_POOL }, async close() {}, async dispose() {} },
+    accountClient: {
+      async getBalance() { accountCalls += 1; return { balance: 1, trial: null } },
+      async getCheckinTasks() { accountCalls += 1; return { tasks: [] } },
+    },
+  })
+  t.after(() => controller.dispose())
+  assert.equal((await controller.restore()).restored, false)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(accountCalls, 0, 'a signed-out start asks the account service nothing')
+})
+
+test('a failing startup account refresh is silent and keeps the cached numbers', async t => {
+  const { controller } = harness({
+    authClient: {
+      async authStatus() { return { configured: true, authenticated: true, pending: false } },
+      async cancelLogin() {},
+      async dispose() {},
+    },
+    modelSource: { async refresh() { return FIXTURE_POOL }, async close() {}, async dispose() {} },
+    accountClient: {
+      async getBalance() { throw Object.assign(new Error('x'), { code: 'transport_error' }) },
+      async getCheckinTasks() { throw Object.assign(new Error('y'), { code: 'invalid_response' }) },
+    },
+    accountCache: {
+      read: () => ({ balance: 888, trial: null, checkinTasks: [], updatedAt: '2026-11-29T13:00:00.000Z' }),
+      save: () => { throw new Error('must not write a failed refresh') },
+    },
+  })
+  t.after(() => controller.dispose())
+  await controller.restore()
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(controller.account().balance, 888, 'the previous numbers survive')
+  assert.equal(controller.status().error, null, 'a background failure is not the user\'s error')
+})
+
+test('a check-in whose follow-up balance read fails keeps the balance and reports that half', async t => {
+  let reads = 0
+  const { controller } = harness({
+    accountClient: {
+      // The read before the POST works; the balance read after it fails.
+      async getBalance() {
+        reads += 1
+        if (reads > 1) throw Object.assign(new Error('a'), { code: 'transport_error' })
+        return { balance: 5000, trial: null }
+      },
+      async getCheckinTasks() {
+        return { tasks: [{ id: 1, progress: 0, target: 1, checkedIn: false, available: true }] }
+      },
+      async checkIn() { return { creditsAwarded: 120 } },
+    },
+  })
+  t.after(() => controller.dispose())
+  await controller.run('refreshAccount')
+  const result = await controller.run('checkIn', { taskId: 1 })
+  assert.equal(result.status, 200, 'the POST succeeded')
+  // The failed half keeps its previous value instead of going blank.
+  assert.equal(result.payload.account.balance, 5000, 'the previous balance stays on screen')
+  // The failure is reported against the balance channel, and the task list — which
+  // did read fine — is not blamed for it.
+  assert.equal(result.payload.account.error, 'transport_error')
+  assert.equal(result.payload.account.checkinError, null)
+})
+
+test('a cache that throws on read cannot stop the controller from being built', async t => {
+  const { controller } = harness({
+    accountCache: {
+      read() { throw new Error('unreadable') },
+      save: () => true,
+    },
+  })
+  t.after(() => controller.dispose())
+  // Construction succeeded and the card simply has nothing cached.
+  assert.equal(controller.account().balance, null)
+  assert.equal(controller.status().error, null)
 })
 
 test('a failed check-in read keeps the balance and reports each half separately', async t => {

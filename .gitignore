@@ -28,6 +28,8 @@ scripts/*
 !scripts/controller.test.mjs
 !scripts/model-preferences.test.mjs
 !scripts/croli-account.test.mjs
+!scripts/account-cache.test.mjs
+!scripts/client-account-view.test.mjs
 !scripts/host.test.mjs
 !scripts/provider-stream.test.mjs
 !scripts/device-signing.test.mjs
