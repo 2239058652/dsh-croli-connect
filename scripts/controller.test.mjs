@@ -130,7 +130,7 @@ const SETTINGS = Object.freeze({
  *
  * @param {{ ready?: boolean, pool?: object[], onEmit?: () => void, onReplace?: () => void }} [options]
  */
-function harness({ ready = false, pool, onEmit, onReplace, modelSource, authClient, modelPreferences, accountClient, accountCache } = {}) {
+function harness({ ready = false, pool, onEmit, onReplace, modelSource, authClient, modelPreferences, accountClient, accountCache, resetDevice } = {}) {
   const runtime = fakeRuntime({ ready })
   const client = fakeClient({ pool })
   const registry = { routes: [], emits: [], replaces: [], lastAdapter: null, providers: [] }
@@ -179,6 +179,7 @@ function harness({ ready = false, pool, onEmit, onReplace, modelSource, authClie
     modelPreferences,
     accountClient,
     accountCache,
+    resetDevice,
   })
   return { controller, runtime, client, registry, modelsByRoute }
 }
@@ -1303,4 +1304,232 @@ test('disposing during an account refresh prevents late account publication', as
   release({ balance: 99, trial: { active: false, remainingCredits: null, nextResetAt: null } })
   assert.equal((await result).payload.error, 'runtime_changed')
   assert.equal(controller.account().balance, null)
+})
+
+// ── switching accounts: sign out, and forget the device identity ─────────────
+
+/**
+ * A sign-in client that records every call, so the order of a logout is visible.
+ * `clearLogin` is the only method that actually signs out.
+ */
+function fakeAuthClient({ authenticated = true, cleared = true } = {}) {
+  const calls = []
+  return {
+    calls,
+    async startLogin() { calls.push('startLogin'); return { authorizationUrl: 'https://clerk.croli.net/x' } },
+    async cancelLogin() { calls.push('cancelLogin') },
+    async authStatus() {
+      calls.push('authStatus')
+      return { configured: true, authenticated, pending: false, error: null }
+    },
+    async dispose() { calls.push('dispose') },
+    clearLogin() { calls.push('clearLogin'); return { cleared } },
+  }
+}
+
+test('logout deletes the session, drops the models, and reports honestly', async () => {
+  const authClient = fakeAuthClient()
+  // A cache that must not survive: it describes the account being signed out.
+  let cacheCleared = 0
+  const { controller } = harness({
+    authClient,
+    accountCache: {
+      read: () => ({ balance: 5000, trial: null, checkinTasks: [], updatedAt: '2026-11-30T00:00:00.000Z' }),
+      save: () => true,
+      clear: () => { cacheCleared += 1; return true },
+    },
+    modelSource: {
+      async refresh() { return FIXTURE_POOL },
+      async close() { authClient.calls.push('poolClose') },
+      async dispose() {},
+    },
+  })
+  await controller.restore()
+  assert.equal(controller.status().modelCount, 3, 'the pool really was published first')
+  assert.equal(controller.account().balance, 5000, 'and the cached numbers are on screen')
+
+  const result = await controller.run('logout')
+  assert.equal(result.status, 200)
+  assert.equal(result.payload.ok, true)
+  assert.equal(result.payload.cleared, true)
+
+  // The order matters: an in-flight sign-in is abandoned first, then the models
+  // go, and only then is the credential deleted.
+  assert.deepEqual(authClient.calls.filter(name => name !== 'authStatus'), ['cancelLogin', 'poolClose', 'clearLogin'])
+  assert.equal(controller.status().authenticated, false, 'the card no longer claims a sign-in')
+  assert.equal(controller.status().modelCount, 0, 'a signed-out card advertises no model')
+  assert.equal(controller.status().modelReady, false)
+  assert.equal(controller.account().balance, null, 'the previous account numbers are gone')
+  assert.equal(cacheCleared, 1, 'and so is the on-disk cache')
+})
+
+test('the departed account numbers never come back through stop', async () => {
+  // The in-memory copy of the cache is what `stop()` restores from, so signing out
+  // has to clear that too — otherwise deleting the file alone would not be enough.
+  // The fake mirrors the real `AccountCache`: `clear()` makes `read()` answer null.
+  const stored = { balance: 7777, trial: null, checkinTasks: [], updatedAt: '2026-11-30T00:00:00.000Z' }
+  let onDisk = stored
+  const { controller } = harness({
+    authClient: fakeAuthClient(),
+    accountCache: { read: () => onDisk, save: () => true, clear: () => { onDisk = null; return true } },
+  })
+  assert.equal(controller.account().balance, 7777, 'the cached balance is shown first')
+  await controller.run('logout')
+  assert.equal(controller.account().balance, null, 'signing out drops it')
+  assert.equal(onDisk, null, 'and the file is gone')
+  // `stop()` restores from the cached snapshot; it must restore "nothing", not the
+  // numbers of the account that just left. This is exactly the case the in-memory
+  // copy would have resurrected if `logout` had only deleted the file.
+  await controller.run('stop')
+  assert.equal(controller.account().balance, null, 'a later teardown cannot resurrect them')
+})
+
+test('logout reports a store that had nothing to delete without failing', async () => {
+  const authClient = fakeAuthClient({ cleared: false })
+  const { controller } = harness({ authClient })
+  const result = await controller.run('logout')
+  assert.equal(result.status, 200)
+  assert.equal(result.payload.cleared, false, 'already signed out; not an error')
+})
+
+test('a failed session delete still revokes the models, and says it failed', async () => {
+  const authClient = fakeAuthClient()
+  // The store refuses (a renewal holds the lock), which must surface as a code
+  // rather than a silent success.
+  authClient.clearLogin = () => { throw Object.assign(new Error('locked'), { code: 'refresh_locked' }) }
+  const { controller } = harness({
+    authClient,
+    modelSource: {
+      async refresh() { return FIXTURE_POOL },
+      async close() {},
+      async dispose() {},
+    },
+  })
+  await controller.restore()
+  const result = await controller.run('logout')
+  assert.equal(result.status, 502)
+  assert.equal(result.payload.error, 'refresh_locked')
+  // Models are revoked before the delete is attempted, so the released pool key
+  // does not stay resolvable even though the session file survived.
+  assert.equal(controller.status().modelCount, 0)
+  // And the machine really is still signed in — `auth.json` is intact, so claiming
+  // 未登录 here would be contradicted by the very next 检查认证状态.
+  assert.equal(controller.status().authenticated, true)
+  // The numbers were not touched either: this logout did not happen.
+  assert.equal(controller.account().error, null)
+})
+
+test('a failed device reset leaves the models alone', async () => {
+  const { controller } = harness({
+    authClient: fakeAuthClient(),
+    // A concurrent registration holds the lock; the delete is refused.
+    resetDevice: () => { throw Object.assign(new Error('locked'), { code: 'registration_locked' }) },
+    modelSource: {
+      async refresh() { return FIXTURE_POOL },
+      async close() {},
+      async dispose() {},
+    },
+  })
+  await controller.restore()
+  assert.equal(controller.status().modelCount, 3)
+  const result = await controller.run('resetDevice')
+  assert.equal(result.status, 502)
+  assert.equal(result.payload.error, 'registration_locked')
+  // Nothing was deleted, so nothing should have been torn down: a refused click
+  // must not cost the user the models they were using.
+  assert.equal(controller.status().modelCount, 3)
+  assert.equal(controller.status().authenticated, true)
+})
+
+test('logout works on a store client that does not implement clearLogin', async () => {
+  // A fixture/degraded client must answer a machine code, not crash the action.
+  const { controller } = harness({ authClient: {
+    async cancelLogin() {},
+    async authStatus() { return { configured: true, authenticated: true, pending: false } },
+    async dispose() {},
+  } })
+  const result = await controller.run('logout')
+  assert.equal(result.status, 502)
+  assert.equal(result.payload.error, 'not_ready')
+})
+
+test('resetting the device identity revokes the models signed with that key', async () => {
+  const closings = []
+  let resets = 0
+  const { controller } = harness({
+    authClient: fakeAuthClient(),
+    resetDevice: () => { resets += 1; return { reset: true } },
+    modelSource: {
+      async refresh() { return FIXTURE_POOL },
+      async close() { closings.push('close') },
+      async dispose() {},
+    },
+  })
+  await controller.restore()
+  assert.equal(controller.status().modelCount, 3)
+
+  const result = await controller.run('resetDevice')
+  assert.equal(result.status, 200)
+  assert.equal(result.payload.reset, true)
+  assert.equal(resets, 1)
+  assert.deepEqual(closings, ['close'], 'the bridge built on the deleted key is closed first')
+  // The session is untouched: only the device identity was forgotten.
+  assert.equal(controller.status().authenticated, true, 'resetting a device is not a sign-out')
+  assert.equal(controller.status().modelCount, 0, 'but the pool it was serving is gone')
+})
+
+test('resetting a device that was never registered succeeds without a network call', async () => {
+  let resets = 0
+  const { controller } = harness({
+    resetDevice: () => { resets += 1; return { reset: false } },
+    authClient: fakeAuthClient(),
+  })
+  const result = await controller.run('resetDevice')
+  assert.equal(result.payload.reset, false, 'nothing to delete is not a failure')
+  assert.equal(resets, 1)
+})
+
+test('the account-switch actions are refused off loopback and on the wrong method', async () => {
+  for (const [path, method] of [
+    [`${API_PREFIX}/logout`, 'GET'],
+    [`${API_PREFIX}/reset-device`, 'GET'],
+  ]) {
+    const { controller } = harness({ authClient: fakeAuthClient(), resetDevice: () => ({ reset: false }) })
+    // Right path, wrong method.
+    const wrong = await handleManagementRequest(controller, { path, method, remoteAddress: '127.0.0.1' })
+    assert.equal(wrong.status, 405, `${path} is POST only`)
+    // Right method, foreign caller.
+    const remote = await handleManagementRequest(controller, { path, method: 'POST', remoteAddress: '10.0.0.9' })
+    assert.equal(remote.status, 403, `${path} is loopback only`)
+    const crossSite = await handleManagementRequest(controller, {
+      path, method: 'POST', remoteAddress: '127.0.0.1', secFetchSite: 'cross-site',
+    })
+    assert.equal(crossSite.status, 403, `${path} refuses a cross-site post`)
+  }
+})
+
+test('logout drops a startup restore that is still in flight', async () => {
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const authClient = fakeAuthClient()
+  const { controller } = harness({
+    authClient,
+    modelSource: {
+      refresh: () => pending,
+      async close() {},
+      async dispose() {},
+    },
+  })
+  const restoring = controller.restore()
+  // Give restore its turn so the pool refresh is genuinely awaiting.
+  await new Promise(done => setTimeout(done, 0))
+  const out = await controller.run('logout')
+  // The restore holds the single-flight slot, so a click during it is busy —
+  // which is the documented, honest answer, and never a race.
+  assert.equal(out.status, 409)
+  release(FIXTURE_POOL)
+  assert.equal((await restoring).restored, true)
+  // Once the slot frees, the same click works and clears everything.
+  assert.equal((await controller.run('logout')).status, 200)
+  assert.equal(controller.status().modelCount, 0)
 })

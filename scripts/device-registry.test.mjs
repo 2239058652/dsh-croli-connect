@@ -8,7 +8,9 @@
  * Three cases: an already-registered file is reused with zero network; a fresh
  * registration does one challenge and one register and lands a verifiable state
  * file; and a failed register leaves the attempt marker so a second call refuses
- * without creating a second device.
+ * without creating a second device. Three more cover `reset()`: it deletes the
+ * device file so the next registration makes a new key, and it refuses while a
+ * registration is in progress.
  *
  * Run: node --test scripts/device-registry.test.mjs
  */
@@ -156,6 +158,86 @@ test('a failed register keeps the attempt marker and a second call does not retr
     await assert.rejects(registry.register(), error => error.code === 'device_registration_uncertain')
     assert.equal(relay.calls.challenge, 1, 'no second challenge')
     assert.equal(relay.calls.register, 1, 'no second register')
+  } finally {
+    space.remove()
+  }
+})
+
+test('reset deletes the device file so the next registration makes a new key', async () => {
+  const space = tempDir()
+  try {
+    const store = fakeStore()
+    const relay = fakeRelay()
+    const registry = new DeviceRegistry({ dataDir: space.dir, store, fetch: relay.fetch })
+
+    const first = await registry.register()
+    assert.equal(first.reused, false)
+    const before = JSON.parse(readFileSync(join(space.dir, 'direct-device.json'), 'utf8'))
+
+    // Deleting is local only: no relay route exists to remove the old record.
+    const result = registry.reset()
+    assert.deepEqual(result, { reset: true })
+    assert.equal(relay.calls.challenge, 1, 'reset never touches the network')
+    assert.equal(relay.calls.register, 1)
+    assert.equal(existsSync(join(space.dir, 'direct-device.json')), false)
+
+    // A second registration is allowed again, and it is a different device.
+    const second = await registry.register()
+    assert.deepEqual(second, { registered: true, reused: false }, 'a new device, not a reuse')
+    assert.equal(relay.calls.challenge, 2)
+    assert.equal(relay.calls.register, 2)
+    const after = JSON.parse(readFileSync(join(space.dir, 'direct-device.json'), 'utf8'))
+    assert.notEqual(after.deviceId, before.deviceId, 'a new key means a new device id')
+    assert.notEqual(after.privateKeyPem, before.privateKeyPem)
+    assert.equal(after.registered, true)
+  } finally {
+    space.remove()
+  }
+})
+
+test('reset also clears an unconfirmed registration so the account switch can proceed', async () => {
+  const space = tempDir()
+  try {
+    const store = fakeStore()
+    const relay = fakeRelay({ registerStatus: 500 })
+    const registry = new DeviceRegistry({ dataDir: space.dir, store, fetch: relay.fetch })
+    await assert.rejects(registry.register())
+    // The failed attempt blocks every later call with `device_registration_uncertain`.
+    await assert.rejects(registry.register(), error => error.code === 'device_registration_uncertain')
+
+    assert.deepEqual(registry.reset(), { reset: true })
+    // Now a healthy registration goes through: the reset is the escape hatch.
+    const healthy = new DeviceRegistry({ dataDir: space.dir, store, fetch: fakeRelay().fetch })
+    assert.deepEqual(await healthy.register(), { registered: true, reused: false })
+  } finally {
+    space.remove()
+  }
+})
+
+test('reset with no device file is a no-op, and it refuses while another registration holds the lock', async () => {
+  const space = tempDir()
+  try {
+    const registry = new DeviceRegistry({ dataDir: space.dir, store: fakeStore(), fetch: fakeRelay().fetch })
+    assert.deepEqual(registry.reset(), { reset: false }, 'nothing to delete is not an error')
+
+    // A registration lock means another writer owns the files right now.
+    writeFileSync(join(space.dir, 'direct-device.register.lock'), '', 'utf8')
+    assert.throws(() => registry.reset(), error => error.code === 'registration_locked')
+    assert.equal(existsSync(join(space.dir, 'direct-device.json')), false, 'and nothing was deleted')
+  } finally {
+    space.remove()
+  }
+})
+
+test('reset on a machine with no data directory at all answers without creating one', async () => {
+  const space = tempDir()
+  try {
+    // The directory the constructor was given does not exist: nothing to delete,
+    // and no directory should spring into being just because of a reset.
+    const missing = join(space.dir, 'never-created')
+    const registry = new DeviceRegistry({ dataDir: missing, store: fakeStore(), fetch: fakeRelay().fetch })
+    assert.deepEqual(registry.reset(), { reset: false })
+    assert.equal(existsSync(missing), false)
   } finally {
     space.remove()
   }

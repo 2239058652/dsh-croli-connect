@@ -8,6 +8,9 @@
  * Five cases: a valid session with no request, a due renewal saved before it is
  * returned, two concurrent callers sharing one request, a failing renewal leaving
  * the marker behind, and an exclusive lock across store instances.
+ * Three more cover signing out: the session and its markers are deleted, a store
+ * with nothing stored answers without touching the disk, and the next login after
+ * a deletion is not blocked by the old uncertain marker.
  *
  * Run: node --test scripts/private-session-store.test.mjs
  */
@@ -156,6 +159,59 @@ test('a second store instance finds the lock held and never steals it', async ()
     assert.deepEqual(saved, { saved: true })
     assert.equal(JSON.parse(readFileSync(join(freshDir, 'auth.json'), 'utf8')).access_token, 'FAKE-LOGIN-ACCESS')
     assert.equal(slow.calls.length, 1, 'a login never contacts the token endpoint')
+  } finally {
+    space.remove()
+  }
+})
+
+test('clearLogin deletes the session and every marker it owns', () => {
+  const space = workspace({ expiresInSeconds: 3600 })
+  // Leave an uncertain-rotation marker behind, as a failed renewal would.
+  writeFileSync(join(space.dir, 'auth-session.pending'), JSON.stringify({ startedAt: NOW }), 'utf8')
+  const store = new PrivateSessionStore({ dataDir: space.dir, fetch: tokenFetch().fetch, now: () => NOW })
+  try {
+    assert.deepEqual(store.clearLogin(), { cleared: true })
+    assert.equal(existsSync(join(space.dir, 'auth.json')), false, 'the session is gone')
+    assert.equal(
+      existsSync(join(space.dir, 'auth-session.pending')),
+      false,
+      'the marker must go too: left behind it would block the next sign-in with refresh_unconfirmed',
+    )
+    assert.equal(existsSync(join(space.dir, 'auth-session.lock')), false, 'the lock is released')
+    // The store now reports an absent session, exactly like a fresh machine.
+    assert.throws(() => store.read(), error => error.code === 'session_absent')
+  } finally {
+    space.remove()
+  }
+})
+
+test('clearLogin on a machine that never signed in is a no-op, not an error', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'private-session-empty-'))
+  const store = new PrivateSessionStore({ dataDir: dir, fetch: tokenFetch().fetch, now: () => NOW })
+  try {
+    assert.deepEqual(store.clearLogin(), { cleared: false })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a login right after a logout is not blocked by an old marker', async () => {
+  const space = workspace({ expiresInSeconds: 3600 })
+  writeFileSync(join(space.dir, 'auth-session.pending'), JSON.stringify({ startedAt: NOW }), 'utf8')
+  const stub = tokenFetch({ expiresIn: 3600 })
+  const store = new PrivateSessionStore({ dataDir: space.dir, fetch: stub.fetch, now: () => NOW })
+  try {
+    store.clearLogin()
+    // The next sign-in must succeed; `saveLogin` also clears a marker defensively,
+    // but only `clearLogin` is what removes the one the user never resolved.
+    const saved = await store.saveLogin({
+      access_token: 'FAKE-SECOND-ACCOUNT-ACCESS',
+      refresh_token: 'FAKE-SECOND-ACCOUNT-REFRESH',
+      expires_at: Math.floor(NOW / 1000) + 3600,
+    })
+    assert.deepEqual(saved, { saved: true })
+    assert.equal(store.read().access_token, 'FAKE-SECOND-ACCOUNT-ACCESS')
+    assert.equal(existsSync(join(space.dir, 'auth-session.pending')), false)
   } finally {
     space.remove()
   }

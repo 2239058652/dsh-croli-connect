@@ -7,7 +7,7 @@
  *   · the module imports with real host packages resolved from the DSH install;
  *   · `inject` names only `llm`, and `webServer` is scoped, not injected;
  *   · mounting registers exactly one provider route with an empty catalog;
- *   · mounting registers the six management routes plus status, and no others;
+ *   · mounting registers the management routes (and no others);
  *   · nothing spawns a process, dials a socket, or reads credentials on mount;
  *   · teardown disposes without a runtime ever having been created.
  *
@@ -156,10 +156,12 @@ test('apply registers one empty provider route and the management routes', () =>
     `${API_PREFIX}/check-in`,
     `${API_PREFIX}/icon`,
     `${API_PREFIX}/login`,
+    `${API_PREFIX}/logout`,
     `${API_PREFIX}/models`,
     `${API_PREFIX}/refresh-account`,
     `${API_PREFIX}/refresh-models`,
     `${API_PREFIX}/register-device`,
+    `${API_PREFIX}/reset-device`,
     `${API_PREFIX}/set-model`,
     `${API_PREFIX}/start`,
     `${API_PREFIX}/status`,

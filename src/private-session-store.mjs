@@ -8,6 +8,7 @@
  *   read()                      explicit I/O, returns the parsed session
  *   getSession({forceRefresh})  valid token straight back, otherwise ONE renewal
  *   saveLogin(session)          explicit replace for a future OAuth login
+ *   clearLogin()                explicit delete, so this machine is signed out
  *
  * Guarantees that matter to a caller:
  *   - construction performs no I/O; importing this module touches nothing;
@@ -332,6 +333,52 @@ export class PrivateSessionStore {
       const known = new Set(['session_changed', 'access_token_missing', 'refresh_token_missing', 'expiry_invalid'])
       if (known.has(error?.code)) throw error
       fail('login_storage_failure')
+    } finally {
+      if (lock !== null) {
+        try { closeSync(lock); unlinkSync(paths.lock) } catch { /* best effort on our own lock */ }
+      }
+    }
+  }
+
+  /**
+   * Delete the stored session, returning this machine to "not signed in".
+   *
+   * This is the sign-out half of switching accounts: nothing here talks to the
+   * issuer, so the previous account's tokens stay valid upstream until they
+   * expire. Deleting locally is all this plugin can promise, and it must not
+   * claim more.
+   *
+   * The `pending` marker is removed too. It exists to stop a replay of a refresh
+   * token whose rotation outcome was unclear; once the session itself is gone
+   * there is nothing left to replay, and leaving it behind would make the very
+   * next sign-in refuse with `refresh_unconfirmed`.
+   *
+   * @returns {{ cleared: boolean }} `cleared: false` when nothing was stored
+   */
+  clearLogin() {
+    const paths = this.paths()
+    // The lock is taken for the same reason a renewal takes it: a delete that
+    // raced a rotation could leave the rotated pair on disk. A held lock is
+    // reported, never stolen — the caller can simply try again.
+    let lock = null
+    try {
+      lock = openSync(paths.lock, 'wx', 0o600)
+    } catch {
+      // The data directory may not exist at all, which is already "signed out".
+      if (!existsSync(this.#dataDir)) return { cleared: false }
+      fail('refresh_locked')
+    }
+    try {
+      let existed = false
+      try {
+        unlinkSync(paths.auth)
+        existed = true
+      } catch (error) {
+        if (error?.code !== 'ENOENT') fail('logout_failed')
+      }
+      // Only ever these two files: `paths()` is the complete set this store owns.
+      try { unlinkSync(paths.pending) } catch { /* already absent */ }
+      return { cleared: existed }
     } finally {
       if (lock !== null) {
         try { closeSync(lock); unlinkSync(paths.lock) } catch { /* best effort on our own lock */ }

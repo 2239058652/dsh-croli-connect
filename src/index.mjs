@@ -316,6 +316,9 @@ export function apply(ctx, config = {}) {
     cancelLogin: () => browserLogin.cancel(),
     authStatus: () => browserLogin.authStatus(),
     dispose: () => browserLogin.dispose(),
+    // Signing out is the store's job: it owns `auth.json` and is the only place
+    // that can delete it without racing a renewal.
+    clearLogin: () => sessionStore.clearLogin(),
   }
   const deviceRegistry = new DeviceRegistry({ dataDir: settings.dataDir, store: sessionStore })
   const directSession = new DirectSession({
@@ -331,6 +334,7 @@ export function apply(ctx, config = {}) {
     settings,
     authClient,
     registerDevice: () => deviceRegistry.register(),
+    resetDevice: () => deviceRegistry.reset(),
     modelPreferences: new ModelPreferences({ dataDir: settings.dataDir }),
     // Display-only cache of the last numbers obtained; read at startup, written
     // after an explicit refresh or a successful check-in.
@@ -395,9 +399,11 @@ export function apply(ctx, config = {}) {
       { path: `${API_PREFIX}/start` },
       { path: `${API_PREFIX}/stop` },
       { path: `${API_PREFIX}/login` },
+      { path: `${API_PREFIX}/logout` },
       { path: `${API_PREFIX}/cancel-login` },
       { path: `${API_PREFIX}/check-auth` },
       { path: `${API_PREFIX}/register-device` },
+      { path: `${API_PREFIX}/reset-device` },
       { path: `${API_PREFIX}/refresh-models` },
     ]) {
       webCtx.effect(() =>

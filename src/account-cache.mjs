@@ -141,4 +141,23 @@ export class AccountCache {
     this.cached = document
     return true
   }
+
+  /**
+   * Delete the cache, because it describes an account that is no longer signed in.
+   *
+   * A balance left on disk would be shown at the next startup as if it belonged to
+   * whoever signs in next. Never throws: a cache that cannot be removed is still
+   * ignored afterwards, since `read()` only ever runs at construction.
+   *
+   * @returns {boolean} whether a file was actually removed
+   */
+  clear() {
+    this.cached = null
+    try {
+      unlinkSync(this.path)
+      return true
+    } catch {
+      return false
+    }
+  }
 }

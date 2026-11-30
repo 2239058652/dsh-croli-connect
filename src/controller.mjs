@@ -339,7 +339,7 @@ function emptyAuth() {
  * that same function, so one `poolKeys.clear()` revokes both.
  */
 export function createCroliController(options) {
-  const { settings, logger, runtimeFactory, clientFactory, llm, modelSource, authClient, registerDevice } = options
+  const { settings, logger, runtimeFactory, clientFactory, llm, modelSource, authClient, registerDevice, resetDevice } = options
 
   const poolKeys = new Map()
   /**
@@ -379,7 +379,13 @@ export function createCroliController(options) {
       return null
     }
   }
-  const cachedAccount = readAccountCache()
+  /**
+   * The snapshot read at construction, kept so a dropped cache can still be
+   * described. Mutable on purpose: signing out must clear it too, or the next
+   * `stop()`/`dispose()` would restore the departed account's numbers from this
+   * in-memory copy after the file was already deleted.
+   */
+  let cachedAccount = readAccountCache()
   /** The cached numbers again, for paths that drop the live ones. */
   const cachedSnapshotOf = () => {
     const stored = readAccountCache() ?? cachedAccount
@@ -621,6 +627,92 @@ export function createCroliController(options) {
       if (typeof registerDevice !== 'function') throw Object.assign(new Error('not ready'), { code: 'not_ready' })
       return registerDevice()
     },
+    /**
+     * Sign this machine out, so another account can be authorized.
+     *
+     * The order is deliberate:
+     *   1. abandon any flow in progress, so a callback cannot land mid-logout;
+     *   2. revoke the published bridge and drop every model — a released session
+     *      must never leave a resolvable pool key behind;
+     *   3. delete the stored session. **This** is the step that signs out, and the
+     *      in-memory `auth` is only flipped afterwards: if the delete fails (a
+     *      concurrent renewal holds the lock) the machine really is still signed in,
+     *      and reporting it as signed out would be contradicted by the next
+     *      `check-auth`. Models stay revoked either way — one click re-publishes them.
+     *   4. drop the account numbers, including the on-disk cache, because they
+     *      belong to the account that just left.
+     *
+     * It never contacts the issuer. The previous account's tokens stay valid up
+     * to their expiry; this plugin can only guarantee that they are gone from
+     * this machine.
+     */
+    async logout() {
+      directGeneration += 1
+      directEnabled = false
+      try {
+        // A pending device-code or PKCE flow owns an abort controller and, for
+        // PKCE, a loopback listener: it has to go before the session is deleted.
+        await authClient?.cancelLogin()
+      } catch (error) {
+        // Aborting is best effort; the session is deleted below regardless.
+        logger?.debug?.(`dsh-croli-connect: cancelling sign-in during logout failed: ${errorCodeOf(error)}`)
+      }
+      // Model revocation happens before the delete and is not undone by its
+      // failure: the credentials behind those models are exactly what is being
+      // thrown away, so they must stop resolving first.
+      clearPool()
+      try {
+        await modelSource?.close()
+      } catch (error) {
+        logger?.warn?.(`dsh-croli-connect: closing the pool during logout failed: ${errorCodeOf(error)}`)
+      }
+      if (typeof authClient?.clearLogin !== 'function') {
+        throw Object.assign(new Error('not ready'), { code: 'not_ready' })
+      }
+      // A throwing delete propagates: the caller must not be told it signed out
+      // when `auth.json` is still on disk.
+      const result = await authClient.clearLogin()
+      auth = emptyAuth()
+      // The numbers belonged to the account that just left; keeping them on screen
+      // would show a balance that this machine can no longer vouch for at all.
+      // The in-memory fallback has to go too: `stop()`/`dispose()` read it, and a
+      // later teardown would otherwise put the departed account's numbers back.
+      cachedAccount = null
+      accountSnapshot = emptyAccount()
+      try { options.accountCache?.clear?.() } catch { /* cache is best-effort */ }
+      return { cleared: result?.cleared === true }
+    },
+    /**
+     * Forget this machine's device identity.
+     *
+     * A device registered under the previous account may not be accepted by the
+     * next one, and `DeviceRegistry.register()` reuses an existing registered file
+     * without any network call — so without this, a switched account would have no
+     * way to register again. The next `registerDevice` creates a new key.
+     *
+     * No network here, and the old device record cannot be deleted upstream:
+     * `NativeRelayClient` has no such route.
+     */
+    async resetDevice() {
+      if (typeof resetDevice !== 'function') throw Object.assign(new Error('not ready'), { code: 'not_ready' })
+      // Delete first, and only revoke once it succeeded. `resetDevice()` is
+      // synchronous and so is `clearPool()` below, so no request can be signed with
+      // the deleted key in between. This order also means a refused reset
+      // (`registration_locked`, `busy`) costs the user nothing: the models they
+      // were using stay published instead of vanishing for a click that did nothing.
+      const result = resetDevice()
+      // The published bridge was signed with the key that just disappeared; it must
+      // not outlive it, and the catalog it serves is no longer backed by a device.
+      directGeneration += 1
+      directEnabled = false
+      clearPool()
+      try {
+        await modelSource?.close()
+      } catch (error) {
+        logger?.warn?.(`dsh-croli-connect: closing the pool during a device reset failed: ${errorCodeOf(error)}`)
+      }
+      return result
+    },
     async refreshAccount() {
       return { account: await refreshAccountInfo() }
     },
@@ -853,9 +945,11 @@ export const ROUTES = Object.freeze({
   start: { path: `${API_PREFIX}/start`, method: 'POST', action: 'start' },
   stop: { path: `${API_PREFIX}/stop`, method: 'POST', action: 'stop' },
   login: { path: `${API_PREFIX}/login`, method: 'POST', action: 'login', body: true },
+  logout: { path: `${API_PREFIX}/logout`, method: 'POST', action: 'logout' },
   cancelLogin: { path: `${API_PREFIX}/cancel-login`, method: 'POST', action: 'cancelLogin' },
   checkAuth: { path: `${API_PREFIX}/check-auth`, method: 'POST', action: 'checkAuth' },
   registerDevice: { path: `${API_PREFIX}/register-device`, method: 'POST', action: 'registerDevice' },
+  resetDevice: { path: `${API_PREFIX}/reset-device`, method: 'POST', action: 'resetDevice' },
   refreshModels: { path: `${API_PREFIX}/refresh-models`, method: 'POST', action: 'refreshModels' },
 })
 

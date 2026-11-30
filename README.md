@@ -3,7 +3,7 @@
 把 Croli 的模型服务接进 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的私有 DSH 插件：
 纯 JavaScript 实现浏览器授权、设备签名、服务池查询和会话续期，**不启动、不依赖、也不打包任何 Croli 原生程序**。
 
-> 状态（2026-11-29）：纯 JS 版本已真实完成浏览器 PKCE 首次登录、私有令牌轮换保存、服务池查询与生成，并通过正式 `PrivateSessionStore`、`DirectSession` 与生产适配器验收。启动时自动恢复已保存登录并重建模型池（重启实测有效）。图片输入已用 `DeepSeek-V4.1-Flash` 真实请求验证通过（HTTP 200，模型正确识别测试图颜色）。`grok-4.6` 因上游无可用渠道（`503 No available channel`）已从目录中剔除，不再展示。完整本地回归 151/151 通过。自然到期后的长期无人值守运行仍未实测。
+> 状态（2026-11-29）：纯 JS 版本已真实完成浏览器 PKCE 首次登录、私有令牌轮换保存、服务池查询与生成，并通过正式 `PrivateSessionStore`、`DirectSession` 与生产适配器验收。启动时自动恢复已保存登录并重建模型池（重启实测有效）。图片输入已用 `DeepSeek-V4.1-Flash` 真实请求验证通过（HTTP 200，模型正确识别测试图颜色）。`grok-4.6` 因上游无可用渠道（`503 No available channel`）已从目录中剔除，不再展示。完整本地回归 198/198 通过。自然到期后的长期无人值守运行仍未实测。
 
 ## 它做什么
 
@@ -33,13 +33,30 @@
 
 安装：本包是 `private` 的本地目录，不发布到任何 registry。用 DSH 已有的 GUI 本地目录安装（插件页 / 官方 plugin manager）即可，不需要任何命令行。
 
+## 切换账号
+
+卡片上有两个动作，都要二次确认，都只删本机文件：
+
+| 动作 | 删掉什么 | 不做什么 |
+|---|---|---|
+| **退出登录** | `auth.json`（含残留的 `auth-session.pending`）、当前模型池、`account.json` 余额缓存 | 不通知服务端，不注销远端会话；旧令牌在过期前仍然有效。保留 `direct-device.json`、`models.json` |
+| **重置设备身份** | `direct-device.json`（本机设备私钥），并先撤销用它签名的模型桥 | 不访问网络；旧账号上的那条设备记录删不掉——中继客户端只有 challenge / register / search 三个路由，没有删除接口 |
+
+顺序：**退出登录 → 浏览器授权（新账号）→ 检查认证状态 → 刷新模型**。
+
+若新账号不接受这台旧机器注册的设备（刷新模型报 `pool_absent` / `unauthorized` / `device_registration_required` 一类错误），再点 **重置设备身份**，然后 **注册本插件设备**。注意重置后重新注册会生成一把新密钥，会**再占新账号一个设备名额**。
+
+`退出登录` 之后 `auth-session.pending` 一并删除是有意的：那个标记用于阻止重放一条可能已轮换的刷新令牌，会话都没了还留着它，只会让下一次登录立刻以 `refresh_unconfirmed` 被拒。
+
+**未验证**：「换账号后旧设备是否仍被接受」没有任何实测，也不存在服务端文档——插件能做的是给你一条回退路径（重置设备），不是替服务端保证。另外 `models.json` 的启用/禁用按模型 id 存、不带账号身份，换号后原样保留。
+
 ## 不做的事
 
 - **没有专用 agent 工具**：agent 没有 `croli_*` 工具，不会主动启用、授权、注册或取池。但这**不是**阻止本机程序调用管理路由的技术机制——任何本机进程都能 `POST /api/croli-connect/*`。技术上生效的只有 **loopback 限定 + 同源判定 + 方法校验 + `busy` 单飞**；"每个动作都由人在卡片上点击"是**使用约定**，不是访问控制。
 - **不自动授权、不自动注册设备、不自动签到**：插件加载时只用已保存的登录检查会话并在已登录时重建模型池（见「首次使用」），不会打开浏览器、不会登记新设备、不会领取积分。页面挂载时仅 `GET` 本插件缓存的状态、模型与账户信息，不因此请求 Croli 远端。
 - **不注册占位模型**：没有真实 model id 就是零模型，`modelReady` 保持 `false`。
 - **不写 DSH 配置或 credentials**：池密钥只在本插件内存里。
-- **没有退出登录按钮**，也不自动注销账户。
+- **不自动切换或注销账户**：`退出登录` 与 `重置设备身份` 都是显式点击 + 二次确认，只删本机文件，不通知服务端、不注销远端会话。
 - **不重试聊天请求**：模型请求失败就失败，不会自动重发。
 
 ## 数据文件
@@ -53,7 +70,7 @@
 | `auth-session.lock` / `auth-session.pending` | 续期的独占锁与"结果未确认"标记 |
 | `direct-device.register.lock` | 设备注册的独占锁 |
 | `models.json` | 非秘密的模型禁用清单；刷新与重新启动后保留，不写入 profile 配置 |
-| `account.json` | **仅用于显示的余额/额度缓存**：只含数字与时间戳，不含令牌或账号身份；启动时读取，刷新成功或签到成功后写入 |
+| `account.json` | **仅用于显示的余额/额度缓存**：只含数字与时间戳，不含令牌或账号身份；启动时读取，刷新成功或签到成功后写入，`退出登录` 时删除 |
 
 Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.croli.net`；`croli_free_device_proxy` 只是池选择器，始终不能作为远端 Bearer。
 
@@ -76,6 +93,8 @@ Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.cr
 | POST | `/cancel-login` | 撤回当前授权并关闭本地回调监听 |
 | POST | `/check-auth` | 确认登录状态；临近到期会顺带续期 |
 | POST | `/register-device` | 显式注册本插件设备；已注册则复用 |
+| POST | `/reset-device` | 删除本机的设备身份文件，下次注册会生成新密钥；不访问网络，旧账号上的设备记录删不掉 |
+| POST | `/logout` | 删除本机保存的登录并清空模型池与余额缓存；不通知服务端 |
 | POST | `/refresh-models` | 用私有会话和已注册设备查池并建立签名入口；不注册设备、不发聊天 |
 
 `status` 字段：
@@ -212,24 +231,27 @@ Croli 客户端可以卸载：当前运行不读取其安装目录、进程或�
 ## 测试
 
 ```sh
-node scripts/controller.test.mjs             # 49 项
+node scripts/controller.test.mjs             # 69 项
 node scripts/model-preferences.test.mjs      #  4 项
-node scripts/croli-account.test.mjs          # 10 项
-node scripts/host.test.mjs                   # 14 项
+node scripts/croli-account.test.mjs          # 12 项node scripts/host.test.mjs                   # 14 项
 node scripts/provider-stream.test.mjs        # 13 项
 node scripts/device-signing.test.mjs         # 10 项
 node scripts/device-registration.test.mjs    #  4 项
 node scripts/native-relay-client.test.mjs    #  4 项
 node scripts/signed-relay-bridge.test.mjs    # 12 项
 node scripts/direct-session.test.mjs         #  6 项
-node scripts/private-session-store.test.mjs  #  5 项
+node scripts/private-session-store.test.mjs  #  8 项
 node scripts/device-login.test.mjs           #  6 项
-node scripts/device-registry.test.mjs        #  3 项
+node scripts/device-registry.test.mjs        #  7 项
 node scripts/proxy-chat-once.test.mjs        #  4 项
 node scripts/browser-login.test.mjs          #  5 项
+node scripts/account-cache.test.mjs          # 10 项
+node scripts/client-account-view.test.mjs    # 10 项
 ```
 
-合计 **151 项**（直接依次运行上列 15 个文件，全 pass；受限沙箱不要使用包管理器包装测试），全部本地 fixture：只用假凭据、临时目录和自建回环 HTTP/SSE 服务，无外网、不启动真实 Croli、不碰真实账号。`device-login.test.mjs` 的 6 项仍保留，用途是给 `userinfo` 等共享逻辑做委托验证——设备码的 `startLogin` 目前不从 Host 调用，不是现行登录方式。
+合计 **198 项**（直接依次运行上列 17 个文件，全 pass；受限沙箱不要使用包管理器包装测试），全部本地 fixture：只用假凭据、临时目录和自建回环 HTTP/SSE 服务，无外网、不启动真实 Croli、不碰真实账号。`device-login.test.mjs` 的 6 项仍保留，用途是给 `userinfo` 等共享逻辑做委托验证——设备码的 `startLogin` 目前不从 Host 调用，不是现行登录方式。
+
+`client-account-view.test.mjs` 从 `client/index.js` 源码里取函数求值，测的是浏览器实际运行的那份代码，不是复制品。切换账号相关的用例覆盖：退出登录的顺序（先撤授权 → 再撤模型 → 删会话）、删除失败时不谎报已退出登录、`auth-session.pending` 一并清除、被拒的设备重置不误撤正在用的模型、重置后能重新注册且 `deviceId` 确实变了、以及两个动作在 loopback / 方法 / 跨站三方面的拒绝。
 
 `provider-stream.test.mjs` 的传输守卫只允许本文件自建 fixture 的 loopback 端口；任何其他目标在发出字节前就被拒绝，所以"没有真实请求"这条是可断言的。
 
@@ -250,6 +272,7 @@ Node 的 `node --test` 聚合模式在本机沙箱下可能需要 `--test-isolat
 - 图片转发：Chat Completions 的 `image_url` 与原生 Messages 的 `image` block 原样透传；`javascript:`、`data:text/html`、缺字段、混入 tool 部分的畸形图片在发出前被拒绝（4 个新用例）。
 - 模型可用性过滤：`grok-4.6` 不出现在目录里；整条资源全是不可用模型时不产生空路由。
 - 按模型输出上限：`DeepSeek-V4.1-Flash` 取 384000，其余取 128000，无实测值的模型回落到配置预算。
+- 切换账号：`/logout` 的顺序是撤销进行中的授权 → 清空模型池与池密钥 → 删除会话 → 清空余额缓存；删除失败时（`refresh_locked`）如实回 502，且**不**报告成已退出登录（`auth.json` 还在，下一次检查认证会当场矛盾），但已释放的池密钥不会复活；`/reset-device` 先删文件再撤模型桥，因此被拒时（`registration_locked`）不会关掉正在用的模型，也不改变登录状态；两个动作都拒绝非 loopback、错误方法与跨站请求。
 
 **已真实验证（外部服务）**
 

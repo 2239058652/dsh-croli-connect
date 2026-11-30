@@ -21,8 +21,8 @@ const body = source.slice(start, end + '\n    }'.length)
 const normalizeAccount = new Function(`${body}; return normalizeAccount`)()
 
 /** Pull a plain function out of the client bundle by name. */
-function clientFunction(name) {
-  const from = source.indexOf(`function ${name}(value) {`)
+function clientFunction(name, parameter = 'value') {
+  const from = source.indexOf(`function ${name}(${parameter}) {`)
   assert.ok(from > 0, `${name} must exist in the client bundle`)
   const to = source.indexOf('\n    }', from)
   assert.ok(to > from, `${name} must be closed`)
@@ -32,6 +32,7 @@ function clientFunction(name) {
 
 const formatCredits = clientFunction('formatCredits')
 const compactNumber = clientFunction('compactNumber')
+const describe = clientFunction('describe', 'status')
 
 test('a credit balance is shown exactly, never rounded into K', () => {
   // `10000` used to render as `10K`, which loses the number the user reconciles.
@@ -108,4 +109,23 @@ test('a checked-in task stays listed but is not offerable', () => {
   assert.equal(view.checkinTasks.length, 1, 'it still renders, as 已签到')
   assert.equal(view.checkinTasks[0].checkedIn, true)
   assert.equal(view.checkinTasks[0].available, false)
+})
+
+test('signing out is described as 未登录, not as an unreadable status', () => {
+  // After 退出登录 the Host answers exactly this; calling it 未知 would make a
+  // deliberate action look like a broken read.
+  assert.equal(describe({ authenticated: false, pending: false, configured: false }).auth, '未登录')
+  // The earlier states must not be swallowed by that branch.
+  assert.equal(describe({ authenticated: true, pending: false, configured: true }).auth, '已登录')
+  assert.equal(describe({ authenticated: false, pending: true, configured: true }).auth, '授权进行中')
+  assert.equal(describe({ authenticated: false, pending: false, configured: true }).auth, '已配置，账号状态待确认')
+  // A status that says nothing is still 未知: the absence of fields is not a sign-out.
+  assert.equal(describe({}).auth, '未知')
+  assert.equal(describe(null).auth, '未知')
+})
+
+test('the model count survives an unknown or absent value as a dash', () => {
+  assert.equal(describe({ authenticated: true, modelCount: 3 }).models, '3')
+  assert.equal(describe({ authenticated: true, modelCount: 0 }).models, '0')
+  assert.equal(describe({ authenticated: true }).models, '—')
 })

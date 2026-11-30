@@ -98,3 +98,21 @@ test('a partial snapshot keeps the balance but drops tasks it cannot describe', 
   assert.equal(restored.balance, 500)
   assert.ok(Array.isArray(restored.checkinTasks))
 })
+
+test('clear removes the file so the next account cannot inherit a balance', t => {
+  const dir = workspace(t)
+  const cache = new AccountCache({ dataDir: dir })
+  cache.save(SNAPSHOT)
+  assert.equal(cache.read().balance, 10000, 'the snapshot really was stored')
+
+  assert.equal(cache.clear(), true)
+  assert.equal(cache.read(), null, 'this instance no longer hands the old numbers back')
+  assert.throws(() => statSync(join(dir, 'account.json')), /ENOENT/, 'and the file is gone from disk')
+  // A restart must not resurrect it: that is the whole point of deleting.
+  assert.equal(new AccountCache({ dataDir: dir }).read(), null)
+})
+
+test('clearing an absent cache is not an error', t => {
+  const dir = workspace(t)
+  assert.equal(new AccountCache({ dataDir: dir }).clear(), false)
+})

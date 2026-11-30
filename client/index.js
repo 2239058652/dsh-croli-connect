@@ -21,7 +21,8 @@
  *   · 不轮询授权：授权走浏览器 PKCE 本地回调，用户回到卡片点「检查认证状态」才查；
  *   · 不写 localStorage / sessionStorage，授权链接只活在本卡片的内存里，
  *     且不做 window.open（异步弹窗会被浏览器拦截）——由用户点链接自己打开；
- *   · 没有"退出登录"按钮，不自动注销账户；
+ *   · 不自动注销账户：「退出登录」与「重置设备身份」都是显式点击 + 二次确认，
+ *     且只删本机文件，不通知服务端；
  *   · 所有会打网络/改状态的按钮都只在用户点击后动作，动作期间全部禁用。
  *
  * 不做 JSX：只用 React.createElement + 宿主主题 token，不 import 任何 Harness
@@ -55,9 +56,11 @@ window.__ModuleLoader__.load({
      */
     const ACTIONS = Object.freeze({
       login: { path: '/login', label: '浏览器授权', hint: '由你在浏览器网页里自行完成授权' },
+      logout: { path: '/logout', label: '退出登录', hint: '删除本机保存的登录，回到未登录状态；不会通知服务端，也不会删除已注册的设备' },
       cancelLogin: { path: '/cancel-login', label: '取消授权', hint: '撤回当前这次浏览器授权' },
       checkAuth: { path: '/check-auth', label: '检查认证状态', hint: '在浏览器完成授权（会回调到本机）后点这里确认；检查会复用已有令牌，临近到期时自动续期' },
       registerDevice: { path: '/register-device', label: '注册本插件设备', hint: '显式发起一次设备注册，可能占用账号的一个设备名额；已有设备会直接复用，不发聊天' },
+      resetDevice: { path: '/reset-device', label: '重置设备身份', hint: '删除本机的设备密钥，下次注册会生成一把新密钥并重新登记；换账号后旧设备不被接受时用；不访问网络' },
       refreshModels: { path: '/refresh-models', label: '刷新模型', hint: '用当前登录态查询模型池；不注册设备，也不发聊天请求' },
     })
 
@@ -90,6 +93,8 @@ window.__ModuleLoader__.load({
       not_running: '连接尚未启用',
       login_in_progress: '已有一次登录在进行中',
       no_pending_login: '当前没有进行中的登录',
+      logout_failed: '删除本机登录失败，登录状态未改变；请稍后重试',
+      reset_failed: '删除本机设备身份失败，设备文件未改变；请稍后重试',
       busy: '上一个操作还没结束',
       invalid_model: '模型标识无效',
       unknown_model: '模型不在当前目录里，请先刷新模型',
@@ -358,6 +363,9 @@ window.__ModuleLoader__.load({
      * 纯 JS 版本没有可启停的东西：登录、刷新模型都会直接建立连接，模型目录是否
      * 可用由「模型数量」与模型块共同说明，所以这里不再有「启用/停用连接」这一项。
      * 字段来自 Host 的 status 契约；缺失或类型不对就是未知，不猜成成功。
+     *
+     * 三项都是 false 时是「未登录」而不是「未知」：Host 只有在确认没有可用会话时
+     * 才会这样回答（首次运行、或刚退出登录），说成未知会让人以为状态没读到。
      */
     function describe(status) {
       if (status === null) return { auth: '未知', models: '—' }
@@ -365,6 +373,10 @@ window.__ModuleLoader__.load({
       if (status.authenticated === true) auth = '已登录'
       else if (status.pending === true) auth = '授权进行中'
       else if (status.configured === true) auth = '已配置，账号状态待确认'
+      // All three explicitly false is the Host saying "no usable session" — that is
+      // 未登录 (a first run, or just after 退出登录), not an unreadable status.
+      // Anything else unrecognised stays 未知; it is never guessed as either.
+      else if (status.configured === false && status.pending === false) auth = '未登录'
       const count = Number.isFinite(status.modelCount) && status.modelCount >= 0 ? String(status.modelCount) : '—'
       return { auth, models: count }
     }
@@ -631,6 +643,8 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(null)
       const [notice, setNotice] = useState(null)
       const [authorizationUrl, setAuthorizationUrl] = useState(null)
+      /** 当前等待二次确认的破坏性动作（`logout` / `resetDevice`），或 null。 */
+      const [confirming, setConfirming] = useState(null)
       const alive = useRef(true)
 
       /** 清掉本次授权链接；不触碰任何已登录状态。 */
@@ -841,6 +855,8 @@ window.__ModuleLoader__.load({
         async key => {
           if (busy !== null) return
           const action = ACTIONS[key]
+          // 任何动作开始时，上一轮的确认条都作废：它描述的是一次已经过去的状态。
+          setConfirming(null)
           setBusy(key)
           setError(null)
           setNotice(null)
@@ -868,7 +884,14 @@ window.__ModuleLoader__.load({
             }
             next = await loadStatus()
             if (!alive.current) return
-            if (key === 'cancelLogin') clearAuthorization()
+            // 两个动作都可能让 Host 清空模型池，而且要按「实际发生了什么」重画：
+            // 退出登录即使失败也已经撤掉了模型（凭据正是要被丢掉的东西），所以
+            // 无论成败都要重读模型；账户数字只有成功退出时才被清掉。
+            if (key === 'logout' || key === 'resetDevice') {
+              void loadModels()
+              if (ok && key === 'logout') void loadAccount()
+            }
+            if (key === 'cancelLogin' || key === 'logout') clearAuthorization()
             else if (next !== null && next.pending !== true && next.authenticated === true) clearAuthorization()
           } catch {
             if (!alive.current) return
@@ -877,7 +900,7 @@ window.__ModuleLoader__.load({
             if (alive.current) setBusy(null)
           }
         },
-        [busy, loadStatus, clearAuthorization],
+        [busy, loadStatus, loadModels, loadAccount, clearAuthorization],
       )
 
       const anyBusy = busy !== null
@@ -890,10 +913,31 @@ window.__ModuleLoader__.load({
        */
       const can = {
         login: !anyBusy && !signedIn,
+        logout: !anyBusy && signedIn,
         cancelLogin: !anyBusy && pending,
         checkAuth: !anyBusy,
         registerDevice: !anyBusy && signedIn,
+        // 本地删文件，不联网；没有设备文件时 Host 会如实回答「没删到」。
+        resetDevice: !anyBusy,
       }
+
+      /**
+       * 两个不可撤销的本地动作各要一次二次确认。
+       *
+       * 它们删掉的都是本机文件：一次误点会让用户必须重新走一遍浏览器授权，
+       * 重新注册设备还可能占用账号的一个设备名额。所以第一次点只换成确认条，
+       * 第二次点才真的发 POST。
+       */
+      const DESTRUCTIVE = Object.freeze({
+        logout: {
+          confirm: '确认退出？本机会删掉保存的登录，需要重新授权才能再用；已注册的设备会被保留，服务端不会收到通知。',
+          cancel: '不退出',
+        },
+        resetDevice: {
+          confirm: '确认重置设备身份？本机会删掉现有设备密钥，下次注册会生成一把新密钥并占用账号的一个设备名额；旧账号上的那条设备记录删不掉。',
+          cancel: '不重置',
+        },
+      })
 
       const button = (key, primary) =>
         h(
@@ -902,11 +946,21 @@ window.__ModuleLoader__.load({
             type: 'button',
             style: buttonStyle(primary === true, !can[key]),
             disabled: !can[key],
-            onClick: () => void run(key),
+            onClick: () => {
+              if (DESTRUCTIVE[key] !== undefined) {
+                setConfirming(current => (current === key ? current : key))
+                return
+              }
+              void run(key)
+            },
             title: ACTIONS[key].hint,
           },
           busy === key ? ACTIONS[key].label + '…' : ACTIONS[key].label,
         )
+
+      // 只对当前真的还能执行的动作显示确认条：状态刷新后动作可能已经不可用
+      // （例如在别处退出登录了），那时一条「确认退出」没有任何意义。
+      const confirmation = confirming === null || can[confirming] !== true ? null : DESTRUCTIVE[confirming]
 
       return h(
         'div',
@@ -922,6 +976,41 @@ window.__ModuleLoader__.load({
               button('cancelLogin'),
               button('checkAuth'),
               button('registerDevice'),
+              button('logout'),
+              button('resetDevice'),
+            ),
+        confirmation === null
+          ? null
+          : h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 8, border: '1px solid ' + C.borderL2, borderRadius: C.radiusSm, padding: 10, background: C.bgLayer2 } },
+              h('div', { style: NOTE }, confirmation.confirm),
+              h(
+                'div',
+                { style: { display: 'flex', gap: 8 } },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: { ...buttonStyle(true, false), padding: '4px 10px', fontSize: 11 },
+                    onClick: () => {
+                      const key = confirming
+                      setConfirming(null)
+                      void run(key)
+                    },
+                  },
+                  ACTIONS[confirming].label,
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: { ...buttonStyle(false, false), padding: '4px 10px', fontSize: 11 },
+                    onClick: () => setConfirming(null),
+                  },
+                  confirmation.cancel,
+                ),
+              ),
             ),
         // 授权与设备注册的副作用差异必须说清，不能让人误以为点一下就等于登录成功。
         compact
@@ -933,7 +1022,9 @@ window.__ModuleLoader__.load({
                 + '“浏览器授权”走 PKCE 本地回调（本机监听，约 10 分钟内有效）：点开后在你的浏览器里登录同意即可，'
                 + '不用输入任何设备码；回调完成后回到这里点“检查认证状态”确认。'
                 + '这里不会自动轮询。检查认证会复用已有令牌，临近到期时自动续期（普通状态读取只取缓存，不联网）。'
-                + '首次使用需要先点一次“注册本插件设备”：这是显式动作，可能占用账号的一个设备名额（已有设备会直接复用、不重复登记）。',
+                + '首次使用需要先点一次“注册本插件设备”：这是显式动作，可能占用账号的一个设备名额（已有设备会直接复用、不重复登记）。'
+                + '换账号：先点“退出登录”，再用新账号走一次“浏览器授权 + 检查认证状态 + 刷新模型”；'
+                + '若新账号不接受这台旧设备（提示设备相关错误），再点“重置设备身份”，然后重新注册。',
             ),
         authorizationUrl === null
           ? null

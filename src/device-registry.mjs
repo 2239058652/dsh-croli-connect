@@ -154,6 +154,55 @@ export class DeviceRegistry {
     }
   }
 
+  /**
+   * Forget this machine's device identity, so the next `register()` creates a
+   * new key and registers it.
+   *
+   * Why this exists: `register()` reuses an already-registered file without any
+   * network call, and `#run()` refuses once `registrationAttempted` is set. After
+   * switching accounts there is no path back — a device registered under the old
+   * account may not be accepted by the new one, and both of those rules would
+   * otherwise block a fresh registration forever.
+   *
+   * What it does NOT do: it never contacts the relay, so the old device record
+   * stays on the previous account. `NativeRelayClient` exposes only challenge,
+   * register, and search — there is no delete route to call.
+   *
+   * It holds the same `direct-device.register.lock` that `register()` takes, so a
+   * delete cannot interleave with a registration that is already signing.
+   *
+   * @returns {{ reset: boolean }} `reset: false` when there was no device file
+   */
+  reset() {
+    // Same lock `register()` takes, for the same reason: deleting the key while a
+    // registration is signing with it would race a key that is already in flight.
+    // Checking for the lock and then deleting without holding it would leave a
+    // window where both can happen, so the delete happens under it.
+    if (this.#inFlight !== null) fail('busy')
+    const devicePath = join(this.#dataDir, DEVICE_FILE)
+    let lock = null
+    try {
+      lock = openSync(join(this.#dataDir, LOCK_FILE), 'wx', 0o600)
+    } catch {
+      // No directory at all means no device file either: already reset.
+      if (!existsSync(this.#dataDir)) return { reset: false }
+      fail('registration_locked')
+    }
+    try {
+      try {
+        unlinkSync(devicePath)
+        return { reset: true }
+      } catch (error) {
+        if (error?.code !== 'ENOENT') fail('reset_failed')
+        return { reset: false }
+      }
+    } finally {
+      if (lock !== null) {
+        try { closeSync(lock); unlinkSync(join(this.#dataDir, LOCK_FILE)) } catch { /* our own lock */ }
+      }
+    }
+  }
+
   async #run() {
     const devicePath = join(this.#dataDir, DEVICE_FILE)
     try {
