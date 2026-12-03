@@ -29,7 +29,44 @@ const CHAT_PATH = '/chat/completions'
 const MESSAGES_PATH = '/messages'
 const RESPONSES_PATH = '/responses'
 const CLAUDE_MODEL = 'claude-opus-5.5'
-const MAX_BODY = 1_048_576
+/**
+ * Largest request body this bridge will forward, in bytes.
+ *
+ * This is a **local** guard against an unbounded upload, not a mirror of any
+ * upstream limit: no size limit has ever been observed on `ds.croli.net`, and
+ * nothing upstream documents one. It sits far above the previous 1 MiB, which
+ * was borrowed from this project's *local artifact* constants and turned out to
+ * be far too small for real conversations: 1 MiB of UTF-8 Chinese is only about
+ * 350 K characters (~230 K tokens), so a conversation the harness reported as a
+ * few tens of percent full could still be refused here.
+ *
+ * Keep this comfortably above what a full 1 M-token context can weigh:
+ * ~1 M Chinese tokens is ~4.7 MB and ~1 M English tokens ~4.2 MB, so an 8 MiB
+ * ceiling still admits a fully loaded window plus a few inline images.
+ *
+ * Exported so a test can assert its value directly instead of parsing this file.
+ */
+export const MAX_BODY = 8 * 1_048_576
+/**
+ * Largest single image part this bridge will accept, in characters of its URL.
+ *
+ * Kept separate from `MAX_BODY` on purpose: the two answer different questions.
+ * `MAX_BODY` bounds one whole request; this bounds one image part, and it has to
+ * line up with what the adapter actually sends. The profile normalises every
+ * request image to at most 1 MiB (`requestImageMaxBytes`), and base64 inflates
+ * that to `ceil(1048576 / 3) * 4 = 1_398_104` characters before the `data:` prefix.
+ * A cap of 1 MiB therefore rejected a *legitimate* full-size image; 2 MiB admits
+ * the largest one the adapter can produce with room for the `data:image/...;base64,`
+ * prefix.
+ *
+ * This bounds the whole URL string, so a plain http(s) image link is measured by
+ * it too — but such a link is a URL, not image bytes, so in practice the limit
+ * is sized for the base64 case and a long link is simply a long link.
+ *
+ * Sharing one constant would silently retune image validation every time the
+ * request cap changed, in whichever direction that happened to go.
+ */
+export const MAX_IMAGE_PART = 2 * 1_048_576
 /**
  * Highest output budget this bridge will ever forward.
  *
@@ -41,7 +78,40 @@ const MAX_BUDGET = 393_216
 /** The budget used when the caller passes none at all. */
 const DEFAULT_BUDGET = 32_768
 const TIMEOUT_MS = 120_000
+/**
+ * The generic refusal for every other failure on this bridge.
+ *
+ * Deliberately opaque: it is what an upstream error, a bad body, or a closed
+ * bridge answers, and none of those may leak a secret or an upstream message.
+ */
 const FAILURE_BODY = JSON.stringify({ error: { message: 'Croli model request failed' } })
+/**
+ * The one refusal that must **not** look like a provider error.
+ *
+ * HTTP 413 is what a size limit normally answers with, but pi-ai classifies
+ * *any* 413 as a context overflow (`/^(?:[\w -]+ API error \(413\):|413(?:\s|:|$))/i`
+ * in its `overflow.js`), before it looks at the body or at the harness's own
+ * `classifyPiAiError`. The harness then reports `CONTEXT_WINDOW_EXCEEDED`, which
+ * skips the ordinary retry policy (it carries no `retryChoice`) and instead
+ * sends the turn down the compaction-and-retry path — a path that cannot help,
+ * because the request is rejected for its *byte size*, not its token count. The
+ * user sees "context overflow" on a conversation the harness itself reports as
+ * a few tens of percent full, and every retry fails the same way.
+ *
+ * 400 keeps the same "your request was not accepted" meaning without that
+ * misreading, and is classified as a plain `INVALID_REQUEST`. The message carries
+ * the two numbers so the cause is visible instead of being guessed at.
+ *
+ * @param {number} size bytes actually received when the cap was crossed
+ * @returns {string}
+ */
+const oversizeBody = size => JSON.stringify({
+  error: {
+    message: `local Croli bridge body cap exceeded: ${size} bytes received, ${MAX_BODY} allowed. `
+      + 'This is a size limit in the local bridge, not a model context limit; '
+      + 'reduce the message history or attached images.',
+  },
+})
 /** Preserve the previous default only when no explicit thinking control arrived. */
 const DEEPSEEK_MODEL = 'DeepSeek-V4.1-Flash'
 
@@ -118,7 +188,7 @@ function normaliseMessages(messages) {
 function isImagePart(part) {
   if (part.type !== 'image_url') return false
   const url = part.image_url?.url
-  if (typeof url !== 'string' || url === '' || url.length > MAX_BODY) return false
+  if (typeof url !== 'string' || url === '' || url.length > MAX_IMAGE_PART) return false
   if (url.startsWith('data:image/')) return /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+$/iu.test(url)
   try {
     const parsed = new URL(url)
@@ -135,7 +205,7 @@ function isNativeImageBlock(part) {
   if (source === null || typeof source !== 'object') return false
   if (source.type === 'base64') {
     return typeof source.media_type === 'string' && /^image\/[a-z0-9.+-]+$/iu.test(source.media_type)
-      && typeof source.data === 'string' && source.data !== '' && source.data.length <= MAX_BODY
+      && typeof source.data === 'string' && source.data !== '' && source.data.length <= MAX_IMAGE_PART
   }
   if (source.type === 'url') {
     if (typeof source.url !== 'string' || source.url === '') return false
@@ -294,8 +364,10 @@ export async function createSignedRelayBridge(input) {
         const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
         size += piece.length
         // The cap is enforced on bytes as they arrive, not after decoding.
+        // 400, never 413: see `oversizeBody` for why the status code decides
+        // whether the harness retries or misreports this as a context overflow.
         if (size > MAX_BODY) {
-          send(res, 413, FAILURE_BODY)
+          send(res, 400, oversizeBody(size))
           return
         }
         chunks.push(piece)

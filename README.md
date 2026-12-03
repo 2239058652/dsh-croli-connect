@@ -3,7 +3,7 @@
 把 Croli 的模型服务接进 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的私有 DSH 插件：
 纯 JavaScript 实现浏览器授权、设备签名、服务池查询和会话续期，**不启动、不依赖、也不打包任何 Croli 原生程序**。
 
-> 状态（2026-11-29）：纯 JS 版本已真实完成浏览器 PKCE 首次登录、私有令牌轮换保存、服务池查询与生成，并通过正式 `PrivateSessionStore`、`DirectSession` 与生产适配器验收。启动时自动恢复已保存登录并重建模型池（重启实测有效）。图片输入已用 `DeepSeek-V4.1-Flash` 真实请求验证通过（HTTP 200，模型正确识别测试图颜色）。`grok-4.6` 因上游无可用渠道（`503 No available channel`）已从目录中剔除，不再展示。完整本地回归 198/198 通过。自然到期后的长期无人值守运行仍未实测。
+> 状态（2026-11-29）：纯 JS 版本已真实完成浏览器 PKCE 首次登录、私有令牌轮换保存、服务池查询与生成，并通过正式 `PrivateSessionStore`、`DirectSession` 与生产适配器验收。启动时自动恢复已保存登录并重建模型池（重启实测有效）。图片输入已用 `DeepSeek-V4.1-Flash` 真实请求验证通过（HTTP 200，模型正确识别测试图颜色）。`grok-4.6` 因上游无可用渠道（`503 No available channel`）已从目录中剔除，不再展示。完整本地回归 204/204 通过。自然到期后的长期无人值守运行仍未实测。
 
 ## 它做什么
 
@@ -220,6 +220,25 @@ Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.cr
 
 **真实证据**：用 `DeepSeek-V4.1-Flash` 发过一次带 1×1 红色 PNG 的请求，返回 HTTP 200 且模型正确回答 `Red`，说明中转确实解析了图片内容。
 
+## 请求体大小上限
+
+签名桥对**整个请求体**有一个本地字节上限，当前 **8 MiB**（`signed-relay-bridge.mjs` 的 `MAX_BODY`）。
+
+这个数**不是**上游的限制——`ds.croli.net` 从未观察到任何大小限制，也没有任何文档。它是本插件自己的防御值：早期版本沿用了本项目「读本地文件」的 1 MiB 常量，对真实会话来说远远太小。1 MiB 的 UTF-8 中文只有约 35 万字（约 23 万 token），所以 DSH 显示「上下文才几十 %」的会话也可能被这里拦住。
+
+选 8 MiB 的依据是覆盖一个**满载**上下文：1M 中文 token ≈ 4.7 MB、1M 英文 token ≈ 4.2 MB，再加几张内联图片仍有余量。
+
+**超限时的行为**（很重要）：返回 **HTTP 400**，不是 413。
+
+pi-ai 的 `overflow.js` 会把**任何** 413 判定为上下文溢出（`/^(?:[\w - ]+ API error \(413\):|413(?:\s|:|$))/i`，只看行首状态码，不看正文）。一旦被这样判定，DSH 会归到 `CONTEXT_WINDOW_EXCEEDED`：
+- 该失败码**没有** `retryChoice`，不走常规重试；
+- 转而走「压缩后重发」，而压缩救不了字节超限；
+- `maxOverflowRetries` 默认 1，第二次同样失败后放弃。
+
+结果就是用户在一个 DSH 自己认为「才几十 % 满」的会话上看到「上下文超出」，且重发必然复现。改用 400 后走 `INVALID_REQUEST`，不会被误判成溢出，且错误文案会带上实际字节数和上限值，能直接看出是文本还是图片导致的。
+
+图片部件另有独立上限 `MAX_IMAGE_PART`（2 MiB，按 URL 字符数）：适配器会把每张请求图归一到 ≤1 MiB，base64 后是 `ceil(1048576/3)*4 = 1_398_104` 字符，所以两处若共用一个常量，1 MiB 会**误拒一张合法的满尺寸图片**。两个上限现在分开。
+
 ## 分发
 
 `package.json` 的 `files` 包含 `src`、`client`、`locale`、`cordis.patch.yml`、`README.md` 和用户提供的 `welcome-hero-idle.png` 图标——**不包含任何原生二进制，也不包含 `scripts`**。纯 JS 实现，安装后不需要额外的可执行文件或权限设置。
@@ -233,12 +252,13 @@ Croli 客户端可以卸载：当前运行不读取其安装目录、进程或�
 ```sh
 node scripts/controller.test.mjs             # 69 项
 node scripts/model-preferences.test.mjs      #  4 项
-node scripts/croli-account.test.mjs          # 12 项node scripts/host.test.mjs                   # 14 项
+node scripts/croli-account.test.mjs          # 12 项
+node scripts/host.test.mjs                   # 15 项
 node scripts/provider-stream.test.mjs        # 13 项
 node scripts/device-signing.test.mjs         # 10 项
 node scripts/device-registration.test.mjs    #  4 项
 node scripts/native-relay-client.test.mjs    #  4 项
-node scripts/signed-relay-bridge.test.mjs    # 12 项
+node scripts/signed-relay-bridge.test.mjs    # 17 项
 node scripts/direct-session.test.mjs         #  6 项
 node scripts/private-session-store.test.mjs  #  8 项
 node scripts/device-login.test.mjs           #  6 项
@@ -249,7 +269,7 @@ node scripts/account-cache.test.mjs          # 10 项
 node scripts/client-account-view.test.mjs    # 10 项
 ```
 
-合计 **198 项**（直接依次运行上列 17 个文件，全 pass；受限沙箱不要使用包管理器包装测试），全部本地 fixture：只用假凭据、临时目录和自建回环 HTTP/SSE 服务，无外网、不启动真实 Croli、不碰真实账号。`device-login.test.mjs` 的 6 项仍保留，用途是给 `userinfo` 等共享逻辑做委托验证——设备码的 `startLogin` 目前不从 Host 调用，不是现行登录方式。
+合计 **204 项**（直接依次运行上列 17 个文件，全 pass；受限沙箱不要使用包管理器包装测试），全部本地 fixture：只用假凭据、临时目录和自建回环 HTTP/SSE 服务，无外网、不启动真实 Croli、不碰真实账号。`device-login.test.mjs` 的 6 项仍保留，用途是给 `userinfo` 等共享逻辑做委托验证——设备码的 `startLogin` 目前不从 Host 调用，不是现行登录方式。
 
 `client-account-view.test.mjs` 从 `client/index.js` 源码里取函数求值，测的是浏览器实际运行的那份代码，不是复制品。切换账号相关的用例覆盖：退出登录的顺序（先撤授权 → 再撤模型 → 删会话）、删除失败时不谎报已退出登录、`auth-session.pending` 一并清除、被拒的设备重置不误撤正在用的模型、重置后能重新注册且 `deviceId` 确实变了、以及两个动作在 loopback / 方法 / 跨站三方面的拒绝。
 
@@ -272,6 +292,8 @@ Node 的 `node --test` 聚合模式在本机沙箱下可能需要 `--test-isolat
 - 图片转发：Chat Completions 的 `image_url` 与原生 Messages 的 `image` block 原样透传；`javascript:`、`data:text/html`、缺字段、混入 tool 部分的畸形图片在发出前被拒绝（4 个新用例）。
 - 模型可用性过滤：`grok-4.6` 不出现在目录里；整条资源全是不可用模型时不产生空路由。
 - 按模型输出上限：`DeepSeek-V4.1-Flash` 取 384000，其余取 128000，无实测值的模型回落到配置预算。
+- 请求体上限：超限的 body 返回 **400**（不是 413）且在错误里报出实际字节数与上限、明确说「不是模型上下文限制」；2 MiB 的会话能正常转发（旧上限下会失败）；1 MiB 满尺寸图片的 base64（1,398,104 字符）能被接受而不是被请求体上限误拒。`MAX_BODY` / `MAX_IMAGE_PART` 已导出，测试直接 `import` 断言数值，不再正则解析源码——旧写法在 `8_388_608`、`8 << 20` 这类等价拼法下会把值读成 `8`，换成这些写法测试就会误报。
+- 图片卸载量子：`imageOffloadCountQuantum` 通过生产 `createProfileFactory` 断言为正整数且不超过 `maxRequestImages`——`0` 会让 `requiredImageOffload` 的删除循环用 `NaN` 比较、把请求里**所有**图片一次性卸掉。
 - 切换账号：`/logout` 的顺序是撤销进行中的授权 → 清空模型池与池密钥 → 删除会话 → 清空余额缓存；删除失败时（`refresh_locked`）如实回 502，且**不**报告成已退出登录（`auth.json` 还在，下一次检查认证会当场矛盾），但已释放的池密钥不会复活；`/reset-device` 先删文件再撤模型桥，因此被拒时（`registration_locked`）不会关掉正在用的模型，也不改变登录状态；两个动作都拒绝非 loopback、错误方法与跨站请求。
 
 **已真实验证（外部服务）**
@@ -315,6 +337,7 @@ Node 的 `node --test` 聚合模式在本机沙箱下可能需要 `--test-isolat
 - Web 端卡片的实际渲染与按钮可用性（只做了模块级加载与槽注册断言，没有浏览器截图/DOM 控制）。启动自动恢复同样未在浏览器里目视确认。
 - **大输出上限未压测**：384K / 128K 取自第三方实测与上游文档交叉核对，没有用真实请求跑到这个长度验证。
 - **图片只验证了 DeepSeek 一种**：`claude-opus-5.5` 的原生 Messages 图片块通过了本地 fixture，但没有做过真实请求；其他模型同理。
+- **8 MiB 上限从未对上游验证过**：没有任何 >1 MiB 的真实请求发出去过（用户明确要求不要拿真实账号去试探，以免封号）。上游是否接受、是否更慢、是否另有更小的限制，全部未知。若上游也拒绝，会表现为上游自己的错误码，而不是本地的这条提示。
 - `claude-sonnet-5`、`gemini-4-argon` 从未做过真实请求验证（既没验证可用性，也没验证协议或图片）。
 - 卸载 Croli 桌面端后"仍可用"这一点：当前实现已不依赖它（无子进程、无原生二进制），但未在已卸载环境里单独回归。
 

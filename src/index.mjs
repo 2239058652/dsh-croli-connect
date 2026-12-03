@@ -31,6 +31,11 @@
  * 模型 `contextWindow` / `maxTokens` 是**本地保守预算**（可在 Config 改），
  * 不是上游规格，README 与状态输出都不把它们说成服务端事实。
  *
+ * 签名桥另有一个**请求体字节上限**（`signed-relay-bridge.mjs` 的 `MAX_BODY`，
+ * 当前 8 MiB）。它是本地防御值，不是上游限制；超限时返回 400 而不是 413，
+ * 因为 pi-ai 会把任何 413 误判成上下文溢出，那会让 DSH 放弃重试并报出
+ * 一个与实际原因无关的错误。
+ *
  * @module dsh-croli-connect
  */
 
@@ -274,7 +279,15 @@ export function createProfileFactory(options) {
       // the only thing that decides whether a given model actually accepts them.
       maxRequestImageBytes: 1_048_576,
       maxRequestImages: 4,
-      imageOffloadCountQuantum: 0,
+      // How many of the oldest images one overflow removal takes, rounded up to
+      // this multiple. It must be a positive integer no greater than
+      // `maxRequestImages`: this profile is built by hand, so the library's own
+      // validation never runs on it, and `0` slipped through. Zero is not a
+      // "no quantisation" flag — the count becomes `Math.ceil(excess / 0) * 0`,
+      // i.e. `NaN`, and `count >= NaN` is always false, so the removal loop never
+      // stops and every image in the request is dropped at once. `1` removes
+      // exactly as many as the budget requires, oldest first.
+      imageOffloadCountQuantum: 1,
       requestImagePixelBudget: 4_194_304,
       requestImageMaxBytes: 1_048_576,
       piProvider: buildProvider(route),

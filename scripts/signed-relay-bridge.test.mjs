@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { generateKeyPairSync, createHash, createPublicKey, verify } from 'node:crypto'
 
-import { createSignedRelayBridge } from '../src/signed-relay-bridge.mjs'
+import { createSignedRelayBridge, MAX_BODY, MAX_IMAGE_PART } from '../src/signed-relay-bridge.mjs'
 
 const POOL_ENDPOINT = 'https://ds.croli.net/v1'
 const PLAIN_MODEL = 'DeepSeek-V4.1-Flash'
@@ -416,4 +416,121 @@ test('a 401 is passed through once with no retry and no upstream body', async ()
 
   // After close the old address refuses: the listener is gone.
   await assert.rejects(post(bridge.endpoint, bridge.apiKey, BASE_BODY))
+})
+
+// ── the local request-body cap ──────────────────────────────────────────────
+// The cap is a local guard, and the status code it answers with decides how the
+// harness reads the failure. pi-ai treats ANY 413 as a context overflow, so a
+// local byte limit reported as 413 made the harness report
+// `CONTEXT_WINDOW_EXCEEDED` and skip the ordinary retry policy. These tests pin
+// the two properties that fixed it: the cap is roomy, and it answers 400.
+
+test('the body cap is far above a real conversation, and well over the old 1 MiB', () => {
+  // Asserted through the exported constant, not by parsing this module's source:
+  // a regex over the file broke on any equivalent spelling (`8_388_608`,
+  // `8 << 20`, a helper), and in the worst case read the value as `8`.
+  assert.ok(MAX_BODY >= 8 * 1_048_576, `the cap must admit a full 1M-token window, got ${MAX_BODY}`)
+  assert.ok(MAX_BODY > 1_048_576, 'the borrowed 1 MiB artifact constant must be gone')
+  assert.ok(Number.isSafeInteger(MAX_BODY), 'the cap must be an exact byte count')
+})
+
+test('the image-part cap is its own limit, sized for a full-size base64 image', () => {
+  // One 1 MiB request image reaches `ceil(1048576 / 3) * 4` characters in base64.
+  const fullImageBase64 = Math.ceil(1_048_576 / 3) * 4
+  assert.ok(MAX_IMAGE_PART > fullImageBase64,
+    `an image the adapter can legitimately produce must fit, got cap ${MAX_IMAGE_PART} vs ${fullImageBase64}`)
+  // And the two constants must not have been collapsed back into one: the image
+  // cap has to stay below the request cap, or one image could fill a whole request.
+  assert.ok(MAX_IMAGE_PART < MAX_BODY, 'the per-image cap stays below the whole-request cap')
+})
+
+test('an oversized body is refused as 400 with the real numbers, never as 413', async () => {
+  const { fetch, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    // Just past the cap, expressed in terms of the cap so changing it cannot make
+    // this test silently stop testing what it says.
+    const overCap = MAX_BODY + 1_048_576
+    const huge = 'x'.repeat(overCap)
+    const response = await post(bridge.endpoint, bridge.apiKey, {
+      model: PLAIN_MODEL,
+      messages: [{ role: 'user', content: huge }],
+      stream: true,
+    })
+    assert.equal(response.status, 400, '400, not 413: 413 is read as a context overflow by pi-ai')
+    const text = await response.text()
+    assert.equal(calls.length, 0, 'nothing reached upstream')
+    assert.ok(!text.includes(POOL_KEY))
+    // The message names the two numbers so the cause is visible, and it must
+    // never claim to be a model-side context limit.
+    assert.ok(/body cap exceeded/u.test(text), text)
+    assert.ok(text.includes(`${MAX_BODY} allowed`), 'the cap is reported')
+    assert.ok(/not a model context limit/u.test(text), 'the distinction is stated')
+    // The received size is the point at which the cap was crossed, not the whole
+    // body: the bridge stops reading as soon as the limit is passed.
+    const received = Number(/body cap exceeded: (\d+) bytes received/u.exec(text)?.[1])
+    assert.ok(Number.isFinite(received), `the received size is reported: ${text}`)
+    assert.ok(received > MAX_BODY, `the reported size is over the cap, got ${received}`)
+    assert.ok(received <= overCap, `and does not exceed what was actually sent, got ${received}`)
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a body just under the cap is still forwarded', async () => {
+  const { fetch, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    // 2 MiB: over the old 1 MiB cap, comfortably under the current one. This is
+    // the size that used to fail for no reason the user could see.
+    const twoMiB = 2 * 1_048_576
+    assert.ok(twoMiB < MAX_BODY, 'the fixture must still fit under the cap')
+    const response = await post(bridge.endpoint, bridge.apiKey, {
+      model: PLAIN_MODEL,
+      messages: [{ role: 'user', content: 'y'.repeat(twoMiB) }],
+      stream: true,
+    })
+    assert.equal(response.status, 200, 'a 2 MiB conversation is now servable')
+    await response.text()
+    assert.equal(calls.length, 1)
+    assert.ok(calls[0].body.length > twoMiB, 'the large body really was forwarded')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a full-size image is accepted, not rejected by the request-body cap', async () => {
+  // The profile normalises every request image to at most 1 MiB, which is
+  // `ceil(1048576 / 3) * 4 = 1_398_104` characters once base64-encoded. The image
+  // part used to be bounded by the same 1 MiB constant as the request body, so a
+  // legitimate full-size image was refused. The two limits are separate now.
+  const { fetch, calls } = sseTransport()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    const bytes = 1_048_576
+    const base64 = Buffer.alloc(bytes, 7).toString('base64')
+    const dataUrl = `data:image/png;base64,${base64}`
+    assert.ok(dataUrl.length > 1_048_576, 'the fixture really is larger than the old 1 MiB cap')
+    assert.ok(dataUrl.length <= MAX_IMAGE_PART, 'and it must fit the current per-image cap')
+    assert.ok(dataUrl.length < MAX_BODY, 'one image must never be able to fill a whole request by itself')
+
+    const response = await post(bridge.endpoint, bridge.apiKey, {
+      model: PLAIN_MODEL,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x' }, { type: 'image_url', image_url: { url: dataUrl } }] }],
+      stream: true,
+    })
+    assert.equal(response.status, 200, 'a full-size image part is forwarded')
+    await response.text()
+    assert.equal(calls.length, 1)
+    const sent = JSON.parse(calls[0].body)
+    assert.equal(sent.messages[0].content[1].image_url.url.length, dataUrl.length, 'the image survives intact')
+  } finally {
+    await bridge.close()
+  }
 })

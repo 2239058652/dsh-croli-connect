@@ -281,6 +281,27 @@ test('the applied adapter is a real PiAiAdapter wired to the production factorie
   assert.deepEqual(await record.adapter.listModels(PROVIDER_ROUTE), [])
 })
 
+test('the image offload quantum is a legal positive value, not zero', () => {
+  // `imageOffloadCountQuantum` divides in `requiredImageOffload`: zero makes the
+  // removal count `Math.ceil(excess / 0) * 0`, i.e. NaN, so the loop that removes
+  // oldest images never stops and drops every image at once. The library checks
+  // this on its own input, but this profile is hand-built, so nothing validated it.
+  //
+  // The value is asserted through the shipped profile factory rather than by
+  // reading the source: a comment cannot prove what the running plugin sets.
+  const profile = createProfileFactory({ streamIdleTimeoutMs: 120_000, maxTokensBudget: 131_072 })(
+    'croli', createPiProviderFactory(() => 'KEY'), [],
+  )
+  assert.ok(
+    Number.isSafeInteger(profile.imageOffloadCountQuantum) && profile.imageOffloadCountQuantum > 0,
+    `imageOffloadCountQuantum must be a positive integer, got ${profile.imageOffloadCountQuantum}`,
+  )
+  assert.ok(
+    profile.imageOffloadCountQuantum <= profile.maxRequestImages,
+    'the quantum may not exceed the image count limit',
+  )
+})
+
 test('the icon route serves the supplied PNG only to loopback GET requests', async () => {
   const { ctx, record } = fakeContext()
   apply(ctx, OFFLINE)
