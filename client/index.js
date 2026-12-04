@@ -44,6 +44,7 @@ window.__ModuleLoader__.load({
     const ACCOUNT_PATH = API + '/account'
     const REFRESH_ACCOUNT_PATH = API + '/refresh-account'
     const CHECK_IN_PATH = API + '/check-in'
+    const INVITES_PATH = API + '/invites'
     const ICON_PATH = API + '/icon'
     const CROLI_PROVIDER = 'croli'
 
@@ -312,13 +313,37 @@ window.__ModuleLoader__.load({
           nextResetAt: typeof record.trial.nextResetAt === 'string' ? record.trial.nextResetAt : null,
         }
         : null
+      // Behaviour programs that replaced the retired `checkin` event
+      // (`daily-first-chat`, `import-sessions`). Display only: nothing on this
+      // card reports or claims them, so they are shown as progress + reward.
+      //
+      // A row without a usable progress/target pair is dropped rather than shown
+      // as `0/—`: the Host already drops those, and a row that reached here with a
+      // non-numeric progress would render a nonsense fraction.
+      const programs = Array.isArray(record.tasks)
+        ? record.tasks.filter(task => task !== null && typeof task === 'object' && usableId(task.id)
+          && Number.isFinite(task.progress) && Number.isFinite(task.target) && task.target > 0)
+          .map(task => ({
+            id: task.id,
+            name: typeof task.name === 'string' ? task.name : '',
+            eventKey: typeof task.eventKey === 'string' ? task.eventKey : '',
+            progress: task.progress,
+            target: task.target,
+            settled: task.settled === true,
+            rewardCredits: Number.isFinite(task.rewardCredits) ? task.rewardCredits : 0,
+            periodUnit: typeof task.periodUnit === 'string' ? task.periodUnit : '',
+          }))
+        : []
       return {
         balance: Number.isFinite(record.balance) ? record.balance : null,
         trial,
         checkinTasks: tasks,
+        tasks: programs,
+        claimableCount: Number.isFinite(record.claimableCount) ? record.claimableCount : null,
         updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : null,
         error: typeof record.error === 'string' ? record.error : null,
         checkinError: typeof record.checkinError === 'string' ? record.checkinError : null,
+        taskError: typeof record.taskError === 'string' ? record.taskError : null,
       }
     }
 
@@ -415,9 +440,13 @@ window.__ModuleLoader__.load({
         : account === null || account.balance === null ? '未查询' : formatCredits(account.balance)
       const trial = account === null ? null : account.trial
       const tasks = account === null ? [] : account.checkinTasks
+      // 行为型任务（`daily-first-chat` 等）取代了旧的 `checkin` 事件，
+      // 只展示进度与奖励；上报与领取由 Host 在对话完成后自动完成。
+      const programs = account === null ? [] : account.tasks
       // 余额与签到是两次独立查询：各报各的失败，一个坏了不牵连另一个。
       const stale = account !== null && account.error !== null ? toError(account.error) : null
       const staleTasks = account !== null && account.checkinError !== null ? toError(account.checkinError) : null
+      const stalePrograms = account !== null && account.taskError !== null ? toError(account.taskError) : null
 
       return h(
         'div',
@@ -458,7 +487,10 @@ window.__ModuleLoader__.load({
               { style: META },
               staleTasks !== null
                 ? '签到任务读取失败：' + staleTasks.text + '（余额不受影响）'
-                : '暂无签到任务（点「刷新账户」查询）',
+                : programs.length > 0
+                  // 旧的每日签到已被换成行为任务，这时说「暂无签到任务」会像是坏了。
+                  ? '每日签到已由下方任务取代（完成即自动到账，无需点击）'
+                  : '暂无签到任务（点「刷新账户」查询）',
             )
           : h(
               'div',
@@ -491,8 +523,219 @@ window.__ModuleLoader__.load({
                 )
               }),
             ),
+        // 行为任务：只读展示。没有按钮——完成行为后由 Host 自动上报并领取。
+        programs.length === 0
+          ? (stalePrograms === null ? null : h('div', { style: META }, '任务列表读取失败：' + stalePrograms.text + '（不影响余额与模型）'))
+          : h(
+              'div',
+              { style: LIST },
+              programs.map(task => {
+                const target = task.target === null ? null : task.target
+                const progress = target === null
+                  ? ''
+                  : ' 进度 ' + formatCredits(task.progress) + '/' + formatCredits(target)
+                const done = task.settled === true || (target !== null && task.progress >= target)
+                const reward = task.rewardCredits > 0 ? ' +' + formatCredits(task.rewardCredits) + ' 积分' : ''
+                return h(
+                  'div',
+                  { key: typeof task.id + ':' + task.id, style: LIST_ROW },
+                  h(
+                    'span',
+                    { style: ROW_MAIN },
+                    h('span', { style: VALUE }, task.name === '' ? task.eventKey : task.name),
+                    h(
+                      'span',
+                      { style: META, title: task.eventKey },
+                      (task.periodUnit === 'daily' ? '每日' : '一次性') + progress + reward
+                        + (done ? ' · 已完成' : ''),
+                    ),
+                  ),
+                )
+              }),
+            ),
         stale === null ? null : h('div', { style: WARN }, '上次余额查询没成功：' + stale.text + '（余额未更新，签到信息不受影响）'),
         error === null ? null : h('div', { style: ERR }, error.text),
+      )
+    }
+
+    /**
+     * 邀请数据只做类型收敛：状态码原样保留，因为它是「为什么没到账」的答案。
+     * 无法识别的行直接丢弃，一条坏记录不该让整张表消失。
+     */
+    function normalizeInvites(record) {
+      const source = record !== null && typeof record === 'object' ? record : {}
+      const items = Array.isArray(source.items)
+        ? source.items
+          .filter(item => item !== null && typeof item === 'object'
+            && Number.isSafeInteger(item.id) && item.id >= 0)
+          .map(item => ({
+            id: item.id,
+            status: typeof item.status === 'string' ? item.status : '',
+            rewardCredits: Number.isFinite(item.rewardCredits) ? item.rewardCredits : null,
+            withheld: item.withheld === true,
+            createdAt: typeof item.createdAt === 'string' ? item.createdAt : null,
+            completedAt: typeof item.completedAt === 'string' ? item.completedAt : null,
+            invitee: typeof item.invitee === 'string' ? item.invitee : '',
+          }))
+        : []
+      return {
+        code: typeof source.code === 'string' ? source.code : '',
+        url: typeof source.url === 'string' ? source.url : '',
+        inviterRewardCredits: Number.isFinite(source.inviterRewardCredits) ? source.inviterRewardCredits : null,
+        inviteeRewardCredits: Number.isFinite(source.inviteeRewardCredits) ? source.inviteeRewardCredits : null,
+        completedCount: Number.isFinite(source.completedCount) ? source.completedCount : null,
+        totalRewardCredits: Number.isFinite(source.totalRewardCredits) ? source.totalRewardCredits : null,
+        items,
+        hasMore: source.hasMore === true,
+        codeError: typeof source.codeError === 'string' ? source.codeError : null,
+        listError: typeof source.listError === 'string' ? source.listError : null,
+      }
+    }
+
+    /**
+     * 邀请弹窗。
+     *
+     * 只读：打开时查一次（`rotate:false` 的官方读取形态），关闭不作任何调用。
+     * 用带遮罩的居中模态，因为这里要放一张多行表格；输入框旁的小气泡放不下，
+     * 而且卡片本身不增加常驻内容（用户明确要求不要再往面板堆信息）。
+     *
+     * 状态是服务端自己的枚举（`pending` / `completed`），原样显示：它正是
+     * 「为什么没到账」的答案，翻译成更好听的词会把这一点藏起来。
+     */
+    function InvitesDialog({ open, data, loading, error, onClose, onRetry }) {
+      const overlay = {
+        position: 'fixed',
+        inset: 0,
+        zIndex: 2147483000,
+        background: 'rgba(0, 0, 0, 0.45)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 16,
+      }
+      const panel = {
+        background: C.bgLayer1,
+        border: '1px solid ' + C.borderL2,
+        borderRadius: C.radiusMd,
+        padding: 16,
+        width: '100%',
+        maxWidth: 640,
+        maxHeight: '80vh',
+        overflow: 'auto',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 12,
+      }
+      const cell = { padding: '4px 8px', fontSize: 12, textAlign: 'left', borderBottom: '1px solid ' + C.borderL2 }
+      const head = { ...cell, color: C.labelSecondary, fontWeight: 600, borderBottom: '1px solid ' + C.borderL2 }
+
+      // 关闭：Esc 与点遮罩。只在打开时挂监听，避免常驻。
+      useEffect(() => {
+        if (!open) return undefined
+        // `globalThis.document` 而不是裸 `document`：这个 bundle 也会在没有 DOM
+        // 的环境里被求值，裸引用会在模块初始化时就抛错。
+        const doc = globalThis.document
+        if (!doc) return undefined
+        const onKey = event => { if (event.key === 'Escape') onClose() }
+        doc.addEventListener('keydown', onKey)
+        return () => doc.removeEventListener('keydown', onKey)
+      }, [open, onClose])
+
+      if (!open) return null
+
+      const items = data === null ? [] : data.items
+      const code = data === null ? '' : data.code
+      const completed = data === null ? null : data.completedCount
+      const total = data === null ? null : data.totalRewardCredits
+      // 空码有两种原因，不能都说成失败：真的读失败了（`codeError`），还是这次
+      // 恰好没有码（第一次打开、服务端还没生成）。只有前者才是错误。
+      const codeFailed = data !== null && data.codeError !== null
+
+      const body = loading
+        ? h('div', { style: META }, '读取中…')
+        : error !== null
+          // 整体失败才落到这里；单边失败由下面的字段各自说明。
+          ? h('div', { style: ERR }, error.text)
+          : h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+              h(
+                'div',
+                { style: ROW },
+                h(Detail, { label: '邀请码', value: code !== '' ? code : codeFailed ? '读取失败' : '暂无' }),
+                completed === null ? null : h(Detail, { label: '已到账人数', value: formatCredits(completed) }),
+                total === null ? null : h(Detail, { label: '累计奖励', value: formatCredits(total) }),
+              ),
+              data !== null && data.inviterRewardCredits !== null
+                ? h('div', { style: META }, '每成功邀请 1 人可得 ' + formatCredits(data.inviterRewardCredits) + ' 积分')
+                : null,
+              code === '' ? null : h(
+                'div',
+                { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+                h('input', {
+                  type: 'text',
+                  readOnly: true,
+                  value: data.url,
+                  onFocus: event => event.target.select(),
+                  style: { flex: 1, fontSize: 12, padding: '4px 8px', border: '1px solid ' + C.borderL2, borderRadius: C.radiusSm, background: C.bgLayer2, color: C.labelPrimary },
+                }),
+              ),
+              items.length === 0
+                ? h('div', { style: META }, '还没有邀请记录')
+                : h(
+                    'table',
+                    { style: { borderCollapse: 'collapse', width: '100%' } },
+                    h('thead', null, h('tr', null,
+                      h('th', { style: head }, '被邀请人'),
+                      h('th', { style: head }, '状态'),
+                      h('th', { style: head }, '奖励'),
+                      h('th', { style: head }, '时间'),
+                    )),
+                    h('tbody', null, items.map(item => h(
+                      'tr',
+                      { key: String(item.id) },
+                      h('td', { style: cell }, item.invitee === '' ? '（未显示）' : item.invitee),
+                      // 原始状态 + 一句人话：`pending` 就是「对方还没走完结算条件」。
+                      h('td', { style: { ...cell, color: item.status === 'completed' ? C.success : C.labelSecondary } },
+                        item.status === 'completed' ? '已到账' : item.status === 'pending' ? '待完成' : item.status),
+                      h('td', { style: cell }, item.rewardCredits === null ? '—' : formatCredits(item.rewardCredits)),
+                      h('td', { style: { ...cell, color: C.labelSecondary } },
+                        formatDate(item.completedAt ?? item.createdAt)),
+                    ))),
+                  ),
+              // 只说确定的事：待完成就是还没结算，不是被扣下。
+              data !== null && items.some(item => item.withheld === true)
+                ? h('div', { style: WARN }, '有邀请被标记为不发放奖励：' + items.filter(i => i.withheld).length + ' 条')
+                : null,
+              items.some(item => item.status === 'pending')
+                ? h('div', { style: META }, '「待完成」表示对方还没满足结算条件（通常是尚未通过邀请链接完成新注册），不是奖励被扣下。')
+                : null,
+              // 邀请码单独失败时上面已经显示「读取失败」，这里不再重复一句
+              // 「显示的是上一次的值」——这个组件不缓存上次的值，那样说并不成立。
+              data !== null && data.listError !== null
+                ? h('div', { style: WARN }, '邀请记录这次没读到：' + toError(data.listError).text)
+                : null,
+            )
+
+      return h(
+        'div',
+        { style: overlay, onClick: event => { if (event.target === event.currentTarget) onClose() } },
+        h(
+          'div',
+          { style: panel, role: 'dialog', 'aria-modal': 'true', 'aria-label': '邀请' },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 } },
+            h('span', { style: HEADING }, '邀请'),
+            h(
+              'div',
+              { style: { display: 'flex', gap: 8 } },
+              h('button', { type: 'button', style: { ...buttonStyle(false, false), padding: '2px 8px', fontSize: 11 }, onClick: () => onRetry(), disabled: loading }, loading ? '刷新中…' : '刷新'),
+              h('button', { type: 'button', style: { ...buttonStyle(false, false), padding: '2px 8px', fontSize: 11 }, onClick: () => onClose() }, '关闭'),
+            ),
+          ),
+          body,
+        ),
       )
     }
 
@@ -645,6 +888,11 @@ window.__ModuleLoader__.load({
       const [authorizationUrl, setAuthorizationUrl] = useState(null)
       /** 当前等待二次确认的破坏性动作（`logout` / `resetDevice`），或 null。 */
       const [confirming, setConfirming] = useState(null)
+      // 邀请弹窗：打开才查，关闭即丢弃结果，卡片不保留任何邀请信息。
+      const [invitesOpen, setInvitesOpen] = useState(false)
+      const [invites, setInvites] = useState(null)
+      const [loadingInvites, setLoadingInvites] = useState(false)
+      const [invitesError, setInvitesError] = useState(null)
       const alive = useRef(true)
 
       /** 清掉本次授权链接；不触碰任何已登录状态。 */
@@ -821,6 +1069,30 @@ window.__ModuleLoader__.load({
         }
       }, [modelBusy, loadStatus])
 
+      /**
+       * 读邀请码与邀请记录。
+       *
+       * 只在弹窗打开时调用，不做后台轮询：邀请状态的结算由服务端决定，
+       * 频繁查询没有意义，还会让「待完成」看起来像卡住。
+       */
+      const loadInvites = useCallback(async () => {
+        setLoadingInvites(true)
+        setInvitesError(null)
+        try {
+          const { ok, record } = await postJson(INVITES_PATH)
+          if (!alive.current) return
+          if (!ok || record.ok !== true) {
+            setInvitesError(toError(codeOf(record)))
+            return
+          }
+          setInvites(normalizeInvites(record.invites))
+        } catch {
+          if (alive.current) setInvitesError(toError('network_error'))
+        } finally {
+          if (alive.current) setLoadingInvites(false)
+        }
+      }, [])
+
       /** 显式刷新模型池（会真实请求上游）；结束后重读模型目录与本地状态。 */
       const refreshModels = useCallback(async () => {
         if (busy !== null) return
@@ -978,6 +1250,22 @@ window.__ModuleLoader__.load({
               button('registerDevice'),
               button('logout'),
               button('resetDevice'),
+              // 邀请只在已登录时有意义；弹窗承载全部细节，卡片本身不增加常驻内容。
+              h(
+                'button',
+                {
+                  type: 'button',
+                  style: buttonStyle(false, !signedIn || anyBusy),
+                  disabled: !signedIn || anyBusy,
+                  onClick: () => {
+                    setInvitesOpen(true)
+                    // 每次打开都重新读：邀请状态会变化，缓存会让「待完成」看起来卡住。
+                    void loadInvites()
+                  },
+                  title: '查看邀请码与邀请记录（弹窗展示，不占用面板空间）',
+                },
+                loadingInvites ? '邀请…' : '邀请',
+              ),
             ),
         confirmation === null
           ? null
@@ -1070,6 +1358,18 @@ window.__ModuleLoader__.load({
         status === null && !loading && error === null
           ? h('div', { style: WARN }, '宿主侧后台尚未就绪：只能显示未就绪，不会假装成功。')
           : null,
+        // 弹窗挂在卡片根节点上：它用 fixed 定位，位置与卡片布局无关，
+        // 放在这里也不会给面板增加任何常驻高度。
+        compact === true
+          ? null
+          : h(InvitesDialog, {
+              open: invitesOpen,
+              data: invites,
+              loading: loadingInvites,
+              error: invitesError,
+              onClose: () => setInvitesOpen(false),
+              onRetry: () => void loadInvites(),
+            }),
       )
     }
 

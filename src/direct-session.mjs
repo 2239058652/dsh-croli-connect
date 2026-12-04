@@ -75,6 +75,7 @@ export class DirectSession {
   #maxTokensBudget
   #store
   #now
+  #onTurnComplete = null
   #bridge = null
   #entry = null
   #generation = 0
@@ -95,11 +96,15 @@ export class DirectSession {
     if (!Number.isInteger(budget) || budget <= 0) fail('bad_options')
     const now = options.now ?? Date.now
     if (typeof now !== 'function') fail('bad_options')
+    // Optional: told once per successfully finished model request. Held as a
+    // plain field, never invoked during construction.
+    if (options.onTurnComplete !== undefined && typeof options.onTurnComplete !== 'function') fail('bad_options')
     // Construction performs no I/O: no stat, no read, no socket.
     this.#dataDir = options.dataDir
     this.#fetch = transport
     this.#maxTokensBudget = budget
     this.#now = now
+    this.#onTurnComplete = options.onTurnComplete ?? null
     this.#store = options.store ?? new PrivateSessionStore({ dataDir: options.dataDir, fetch: transport, now })
   }
 
@@ -230,6 +235,8 @@ export class DirectSession {
         fetch: this.#fetch,
         // Every chat start re-checks the session and the pool behind this bridge.
         resolvePool: signal => this.#resolvePool(signal),
+        // Forwarded, not wrapped: the bridge already contains any throw from it.
+        ...(this.#onTurnComplete === null ? {} : { onTurnComplete: this.#onTurnComplete }),
       })
     } catch (error) {
       this.#clearCache()

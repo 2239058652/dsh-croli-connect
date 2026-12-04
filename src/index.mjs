@@ -334,6 +334,11 @@ export function apply(ctx, config = {}) {
     clearLogin: () => sessionStore.clearLogin(),
   }
   const deviceRegistry = new DeviceRegistry({ dataDir: settings.dataDir, store: sessionStore })
+  // Filled in once the controller exists: the bridge is built later (on the first
+  // pool publish), and the controller is what knows whether the turn counts, so
+  // the indirection keeps construction order out of it. Nothing runs until a model
+  // request actually finishes.
+  let conversationReporter = null
   const directSession = new DirectSession({
     dataDir: settings.dataDir,
     store: sessionStore,
@@ -342,6 +347,8 @@ export function apply(ctx, config = {}) {
     // the model id. Anything smaller here would silently strangle a model whose
     // measured output exceeds the global default (DeepSeek).
     maxTokensBudget: Math.max(settings.budgets.maxTokens, ...Object.values(MODEL_OUTPUT_LIMITS), 0),
+    // Passed through so the event metadata can name the model the turn used.
+    onTurnComplete: model => conversationReporter?.(model),
   })
   const controller = createCroliController({
     settings,
@@ -372,8 +379,7 @@ export function apply(ctx, config = {}) {
       new CappedPiAiAdapter(
         {
           profiles,
-          auth: INERT_AUTH,
-          // Model requests authenticate with pool.apiKey; the control token never
+          auth: INERT_AUTH,          // Model requests authenticate with pool.apiKey; the control token never
           // reaches this function.
           resolveApiKey,
           resolveAttachments: () => ctx.get('attachments'),
@@ -393,6 +399,12 @@ export function apply(ctx, config = {}) {
 
   })
 
+  // Now that the controller exists, let a finished model request report the turn
+  // that unlocks the daily credit task. The bridge picks this up on its next
+  // request and is guarded against throws on both ends; `undefined` while the
+  // session is signed out is fine, the controller answers `unsupported`.
+  conversationReporter = () => controller.reportConversation()
+
   // The configurable-provider directory points at this plugin's own profile row.
   const settingsNs = ctx.fiber?.entry?.options?.id ?? PROVIDER_ROUTE
   ctx.llm.registerConfigurableProviders([
@@ -408,6 +420,7 @@ export function apply(ctx, config = {}) {
       { path: `${API_PREFIX}/set-model` },
       { path: `${API_PREFIX}/account` },
       { path: `${API_PREFIX}/refresh-account` },
+      { path: `${API_PREFIX}/invites` },
       { path: `${API_PREFIX}/check-in` },
       { path: `${API_PREFIX}/start` },
       { path: `${API_PREFIX}/stop` },

@@ -362,7 +362,19 @@ export function createCroliController(options) {
   let poolEntries = []
   let catalog = []
   let disabledModels = new Set()
-  const emptyAccount = () => ({ balance: null, trial: null, checkinTasks: [], updatedAt: null, error: null, checkinError: null })
+  const emptyAccount = () => ({
+    balance: null,
+    trial: null,
+    checkinTasks: [],
+    // Behaviour programs that replaced the retired `checkin` event. Display only:
+    // nothing is reported or claimed from a refresh.
+    tasks: [],
+    claimableCount: null,
+    updatedAt: null,
+    error: null,
+    checkinError: null,
+    taskError: null,
+  })
   /**
    * Start from the last known numbers so a restart is not a blank card.
    *
@@ -395,7 +407,8 @@ export function createCroliController(options) {
 
   function account() {
     return { ...accountSnapshot, trial: accountSnapshot.trial ? { ...accountSnapshot.trial } : null,
-      checkinTasks: accountSnapshot.checkinTasks.map(task => ({ ...task })) }
+      checkinTasks: accountSnapshot.checkinTasks.map(task => ({ ...task })),
+      tasks: accountSnapshot.tasks.map(task => ({ ...task })) }
   }
 
   /**
@@ -409,18 +422,22 @@ export function createCroliController(options) {
   async function refreshAccountInfo() {
     if (!options.accountClient) throw Object.assign(new Error('not ready'), { code: 'not_ready' })
     const generation = directGeneration
-    const [balance, tasks] = await Promise.allSettled([
+    const [balance, tasks, programs] = await Promise.allSettled([
       Promise.resolve().then(() => options.accountClient.getBalance()),
       Promise.resolve().then(() => options.accountClient.getCheckinTasks()),
+      // The behaviour programs are a separate read: they are display-only, and a
+      // client without `getTasks` must not turn a working balance into an error.
+      Promise.resolve().then(() => options.accountClient.getTasks?.()),
     ])
     if (disposed || directGeneration !== generation) throw Object.assign(new Error('runtime changed'), { code: 'runtime_changed' })
     const balanceCode = balance.status === 'rejected' ? errorCodeOf(balance.reason) : null
     const tasksCode = tasks.status === 'rejected' ? errorCodeOf(tasks.reason) : null
+    const programsCode = programs.status === 'rejected' ? errorCodeOf(programs.reason) : null
     // Both halves failed: keep whatever is on screen (cached or previously read)
     // and only report the codes. Blanking the numbers here would turn a transient
     // network failure into "your balance is gone", which is worse than stale data.
     if (balance.status === 'rejected' && tasks.status === 'rejected') {
-      accountSnapshot = { ...accountSnapshot, error: balanceCode, checkinError: tasksCode }
+      accountSnapshot = { ...accountSnapshot, error: balanceCode, checkinError: tasksCode, taskError: programsCode }
       throw Object.assign(new Error('account refresh failed'), { code: balanceCode })
     }
     // Field-by-field: a half that failed keeps its previous value. Replacing it
@@ -430,9 +447,16 @@ export function createCroliController(options) {
       balance: balance.status === 'fulfilled' ? balance.value.balance : accountSnapshot.balance,
       trial: balance.status === 'fulfilled' ? balance.value.trial : accountSnapshot.trial,
       checkinTasks: tasks.status === 'fulfilled' ? tasks.value.tasks : accountSnapshot.checkinTasks,
+      tasks: programs.status === 'fulfilled' && programs.value
+        ? programs.value.tasks
+        : accountSnapshot.tasks,
+      claimableCount: programs.status === 'fulfilled' && programs.value
+        ? programs.value.claimableCount
+        : accountSnapshot.claimableCount,
       updatedAt: new Date().toISOString(),
       error: balanceCode,
       checkinError: tasksCode,
+      taskError: programsCode,
     }
     // Persist only numbers this refresh actually obtained. A write failure is not
     // an account failure: the session already holds the values in memory.
@@ -716,6 +740,18 @@ export function createCroliController(options) {
     async refreshAccount() {
       return { account: await refreshAccountInfo() }
     },
+    /**
+     * Read the invite code and history for the panel's popup.
+     *
+     * Read-only: `rotate: false` is the official read-or-create form, and this is
+     * never called without the user opening the popup. Deliberately its own action
+     * rather than part of `refreshAccount`, so the normal account refresh keeps
+     * making two requests instead of four.
+     */
+    async invites() {
+      if (!options.accountClient?.getInvites) throw Object.assign(new Error('not ready'), { code: 'not_ready' })
+      return { invites: await options.accountClient.getInvites() }
+    },
     async checkIn(body) {
       if (!options.accountClient) throw Object.assign(new Error('not ready'), { code: 'not_ready' })
       const generation = directGeneration
@@ -738,6 +774,33 @@ export function createCroliController(options) {
       }
       // A completed POST stays successful even if the following read fails.
       return { creditsAwarded: result.creditsAwarded, account: account() }
+    },
+    /**
+     * Report the turn that just completed, then bank whatever it unlocked.
+     *
+     * Called after a model request has genuinely finished — never on a failed or
+     * aborted one — because the reward is for a completed conversation. It is
+     * deliberately fire-and-forget from the caller's point of view: crediting must
+     * never affect a conversation the user already has the answer to.
+     *
+     * When this lands, re-read so the card shows the new balance and progress.
+     */
+    async reportConversation(model) {
+      if (!options.accountClient?.reportConversation) return { status: 'unsupported', credit: 0 }
+      const generation = directGeneration
+      const result = await options.accountClient.reportConversation({ model })
+      if (disposed || directGeneration !== generation) return result
+      // Only touch the account when something actually changed: a report that the
+      // service called `reported` (or that failed) leaves the numbers as they are,
+      // and re-reading on every turn would double the account traffic.
+      if (result.status === 'claimed' || result.status === 'done') {
+        try {
+          await refreshAccountInfo()
+        } catch (error) {
+          logger?.debug?.(`dsh-croli-connect: account refresh after a conversation report skipped: ${errorCodeOf(error)}`)
+        }
+      }
+      return result
     },
     async setModel(body) {
       if (!isModelId(body?.modelId) || typeof body.enabled !== 'boolean') {
@@ -826,6 +889,30 @@ export function createCroliController(options) {
       }
     } finally {
       inFlight = null
+    }
+  }
+
+  /**
+   * Report a finished conversation without taking the single-flight slot.
+   *
+   * This runs on its own, after a model answer has been delivered, and it must
+   * never make the user's next click answer `busy` — so it deliberately bypasses
+   * `run()`. It is also safe to overlap with a refresh: the account read it may
+   * do at the end is generation-guarded like every other read here.
+   *
+   * Never throws, and never touches `lastError`: a credit that could not be
+   * reported is not a plugin failure the user should see on the card.
+   *
+   * @returns {Promise<{ status: string, credit: number }>}
+   */
+  async function reportConversationQuietly(model) {
+    if (disposed) return { status: 'skipped', credit: 0 }
+    if (typeof actions.reportConversation !== 'function') return { status: 'unsupported', credit: 0 }
+    try {
+      return await actions.reportConversation(model)
+    } catch (error) {
+      logger?.debug?.(`dsh-croli-connect: conversation report skipped: ${errorCodeOf(error)}`)
+      return { status: 'failed', credit: 0 }
     }
   }
 
@@ -931,7 +1018,11 @@ export function createCroliController(options) {
     }
   }
 
-  return { status, models, account, run, restore, dispose, clearPool, applyPool, release: () => registration() }
+  return {
+    status, models, account, run, restore, dispose, clearPool, applyPool,
+    reportConversation: reportConversationQuietly,
+    release: () => registration(),
+  }
 }
 
 /** Route table: path → { method, action?, body? }. `status` is read-only. */
@@ -940,6 +1031,7 @@ export const ROUTES = Object.freeze({
   models: { path: `${API_PREFIX}/models`, method: 'GET', read: 'models' },
   account: { path: `${API_PREFIX}/account`, method: 'GET', read: 'account' },
   refreshAccount: { path: `${API_PREFIX}/refresh-account`, method: 'POST', action: 'refreshAccount' },
+  invites: { path: `${API_PREFIX}/invites`, method: 'POST', action: 'invites' },
   checkIn: { path: `${API_PREFIX}/check-in`, method: 'POST', action: 'checkIn', body: true },
   setModel: { path: `${API_PREFIX}/set-model`, method: 'POST', action: 'setModel', body: true },
   start: { path: `${API_PREFIX}/start`, method: 'POST', action: 'start' },

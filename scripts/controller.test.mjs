@@ -922,8 +922,7 @@ test('account reads are inert snapshots and explicit refresh exposes only accoun
 test('a completed check-in remains successful when the subsequent account read fails', async t => {
   let submissions = 0
   const { controller } = harness({ accountClient: {
-    async checkIn(taskId) { assert.equal(taskId, 'daily'); submissions += 1; return { creditsAwarded: 10 } },
-    async getBalance() { throw Object.assign(new Error('SECRET'), { code: 'http_error' }) },
+    async checkIn(taskId) { assert.equal(taskId, 'daily'); submissions += 1; return { creditsAwarded: 10 } },    async getBalance() { throw Object.assign(new Error('SECRET'), { code: 'http_error' }) },
     async getCheckinTasks() { return { tasks: [{ id: 'daily', progress: 1, target: 1, checkedIn: true, available: false }] } },
   } })
   t.after(() => controller.dispose())
@@ -1532,4 +1531,174 @@ test('logout drops a startup restore that is still in flight', async () => {
   // Once the slot frees, the same click works and clears everything.
   assert.equal((await controller.run('logout')).status, 200)
   assert.equal(controller.status().modelCount, 0)
+})
+
+// ── behaviour tasks on the account card ─────────────────────────────────────
+// Live `ops/home` has carried no `checkin` event since 2026-12-04, only behaviour
+// programs. The controller reads them as a third, independent half so a display
+// list can never fail the balance.
+
+const PROGRAM_TASKS = Object.freeze([
+  { id: 2, name: '每日首次对话', eventKey: 'agent_turn_completed', progress: 0, target: 1,
+    settled: false, rewardCredits: 200, periodUnit: 'daily' },
+  { id: 4, name: '导入本地会话', eventKey: 'conversations_imported', progress: 0, target: 1,
+    settled: false, rewardCredits: 100, periodUnit: 'once' },
+])
+
+test('a refresh exposes behaviour programs alongside the balance', async t => {
+  const { controller } = harness({ accountClient: {
+    async getBalance() { return { balance: 10420, trial: null } },
+    async getCheckinTasks() { return { tasks: [] } },
+    async getTasks() { return { tasks: PROGRAM_TASKS.map(x => ({ ...x })), claimableCount: 0 } },
+  } })
+  t.after(() => controller.dispose())
+  const out = await controller.run('refreshAccount')
+  assert.equal(out.payload.account.balance, 10420)
+  assert.equal(out.payload.account.tasks.length, 2)
+  assert.equal(out.payload.account.claimableCount, 0)
+  assert.equal(out.payload.account.taskError, null)
+  assert.equal(controller.account().checkinTasks.length, 0, 'the retired list is still empty')
+})
+
+test('a task-read failure does not fail the balance, and keeps the previous list', async t => {
+  let fail = false
+  const { controller } = harness({ accountClient: {
+    async getBalance() { return { balance: 7, trial: null } },
+    async getCheckinTasks() { return { tasks: [] } },
+    async getTasks() {
+      if (fail) throw Object.assign(new Error('down'), { code: 'transport_error' })
+      return { tasks: PROGRAM_TASKS.map(x => ({ ...x })), claimableCount: 0 }
+    },
+  } })
+  t.after(() => controller.dispose())
+  await controller.run('refreshAccount')
+  assert.equal(controller.account().tasks.length, 2)
+
+  fail = true
+  const out = await controller.run('refreshAccount')
+  // The refresh still succeeds: only the two primary halves decide that.
+  assert.equal(out.status, 200)
+  assert.equal(out.payload.account.balance, 7, 'the balance was still obtained')
+  assert.equal(out.payload.account.taskError, 'transport_error', 'the failure is reported per field')
+  assert.equal(out.payload.account.tasks.length, 2, 'the previous list is kept, not blanked')
+})
+
+test('a client without getTasks still refreshes, leaving the list empty', async t => {
+  // Degraded/fixture clients must not turn an added optional read into an error.
+  const { controller } = harness({ accountClient: {
+    async getBalance() { return { balance: 1, trial: null } },
+    async getCheckinTasks() { return { tasks: [] } },
+  } })
+  t.after(() => controller.dispose())
+  const out = await controller.run('refreshAccount')
+  assert.equal(out.status, 200)
+  assert.deepEqual(out.payload.account.tasks, [])
+  assert.equal(out.payload.account.taskError, null, 'an unsupported read is not a failure')
+})
+
+test('reporting a conversation does not take the single-flight slot', async t => {
+  // It runs after an answer has been delivered; it must never make the user's
+  // next click answer `busy`.
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const { controller } = harness({ accountClient: {
+    async getBalance() { return { balance: 5, trial: null } },
+    async getCheckinTasks() { return { tasks: [] } },
+    async getTasks() { return { tasks: [], claimableCount: null } },
+    reportConversation() { return pending },
+  } })
+  t.after(() => controller.dispose())
+
+  const reporting = controller.reportConversation()
+  // While the report is outstanding, an ordinary action still runs.
+  const refreshed = await controller.run('refreshAccount')
+  assert.equal(refreshed.status, 200, 'a click during a report is not refused as busy')
+
+  release({ status: 'reported', credit: 0 })
+  const result = await reporting
+  assert.equal(result.status, 'reported')
+})
+
+test('a claimed reward refreshes the card; a plain report does not', async t => {
+  let reads = 0
+  const { controller } = harness({ accountClient: {
+    async getBalance() { reads += 1; return { balance: 10420, trial: null } },
+    async getCheckinTasks() { return { tasks: [] } },
+    async getTasks() { return { tasks: PROGRAM_TASKS.map(x => ({ ...x })), claimableCount: 0 } },
+    async reportConversation({ model }) {
+      assert.equal(model, 'DeepSeek-V4.1-Flash')
+      return { status: 'claimed', credit: 200 }
+    },
+  } })
+  t.after(() => controller.dispose())
+  await controller.run('refreshAccount')
+  const before = reads
+  await controller.reportConversation('DeepSeek-V4.1-Flash')
+  assert.ok(reads > before, 'a claim re-reads so the new balance shows')
+})
+
+test('a failing report never throws and never sets lastError', async t => {
+  const { controller } = harness({ accountClient: {
+    async getBalance() { return { balance: 5, trial: null } },
+    async getCheckinTasks() { return { tasks: [] } },
+    async reportConversation() { throw Object.assign(new Error('nope'), { code: 'transport_error' }) },
+  } })
+  t.after(() => controller.dispose())
+  const result = await controller.reportConversation()
+  assert.equal(result.status, 'failed')
+  // The card must not show a plugin failure for a credit that could not be filed.
+  assert.equal(controller.status().error, null)
+})
+
+test('a controller without a reporting client answers unsupported', async t => {
+  const { controller } = harness({ accountClient: {
+    async getBalance() { return { balance: 5, trial: null } },
+    async getCheckinTasks() { return { tasks: [] } },
+  } })
+  t.after(() => controller.dispose())
+  const result = await controller.reportConversation()
+  assert.equal(result.status, 'unsupported')
+})
+
+test('a disposed controller reports nothing', async t => {
+  let reports = 0
+  const { controller } = harness({ accountClient: {
+    async getBalance() { return { balance: 5, trial: null } },
+    async getCheckinTasks() { return { tasks: [] } },
+    async reportConversation() { reports += 1; return { status: 'claimed', credit: 1 } },
+  } })
+  await controller.dispose()
+  const result = await controller.reportConversation()
+  assert.equal(result.status, 'skipped')
+  assert.equal(reports, 0, 'a disposed controller never touches the account')
+})
+
+// ── invites: its own action, never part of a routine refresh ────────────────
+
+test('invites are served from their own action, not during an account refresh', async t => {
+  let invites = 0
+  const { controller } = harness({ accountClient: {
+    async getBalance() { return { balance: 5, trial: null } },
+    async getCheckinTasks() { return { tasks: [] } },
+    async getTasks() { return { tasks: [], claimableCount: null } },
+    async getInvites() { invites += 1; return { code: 'ABC12345', url: 'https://www.croli.net/invite/?code=ABC12345', items: [], codeError: null, listError: null } },
+  } })
+  t.after(() => controller.dispose())
+  await controller.run('refreshAccount')
+  assert.equal(invites, 0, 'a routine refresh must not spend two extra requests on invites')
+  const out = await controller.run('invites')
+  assert.equal(out.status, 200)
+  assert.equal(out.payload.invites.code, 'ABC12345')
+  assert.equal(invites, 1)
+})
+
+test('a client without invite support answers not_ready rather than crashing', async t => {
+  const { controller } = harness({ accountClient: {
+    async getBalance() { return { balance: 5, trial: null } },
+    async getCheckinTasks() { return { tasks: [] } },
+  } })
+  t.after(() => controller.dispose())
+  const out = await controller.run('invites')
+  assert.equal(out.status, 502)
+  assert.equal(out.payload.error, 'not_ready')
 })

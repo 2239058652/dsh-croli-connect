@@ -292,6 +292,9 @@ export async function createSignedRelayBridge(input) {
   const transport = input.fetch ?? globalThis.fetch
   if (typeof transport !== 'function') bad('bad_fetch')
   if (input.resolvePool !== undefined && typeof input.resolvePool !== 'function') bad('bad_resolve_pool')
+  // Optional observer for "one model request finished successfully". Called at
+  // most once per request, and never for a failure, an abort, or a client hang-up.
+  if (input.onTurnComplete !== undefined && typeof input.onTurnComplete !== 'function') bad('bad_on_turn_complete')
 
   // The caller's objects are read once and never bound to a name that the
   // handler closure keeps: only copied values and `privateKey` survive below.
@@ -307,6 +310,9 @@ export async function createSignedRelayBridge(input) {
   }
   // Held in a mutable binding so `close` can release it.
   let resolvePool = input.resolvePool ?? null
+  // Kept behind a call so a throwing observer can never break this request, and
+  // released on `close` like every other per-start secret.
+  let onTurnComplete = input.onTurnComplete ?? null
   // Throws unless the key really is a P-256 private KeyObject. Held in a mutable
   // binding so `close` can drop it; collection is not guaranteed, but a released
   // reference is unreachable from this closure.
@@ -327,6 +333,30 @@ export async function createSignedRelayBridge(input) {
     if (res.writableEnded || res.destroyed) return
     res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
     res.end(body)
+  }
+
+  /**
+   * Tell the observer that one request finished, exactly once.
+   *
+   * Deferred to a microtask so nothing about the response waits on it: the answer
+   * has already been flushed, and the observer may do network work. Any throw is
+   * swallowed — crediting an account is never allowed to fail a conversation.
+   *
+   * @param {string} model the model the finished request addressed, so the event
+   *   metadata can name it instead of recording `unknown`
+   */
+  const notifyTurnComplete = model => {
+    const observer = onTurnComplete
+    if (observer === null) return
+    queueMicrotask(() => {
+      try {
+        const result = observer(model)
+        // The observer may be async; a rejection is as harmless as a throw.
+        if (result !== null && typeof result === 'object' && typeof result.catch === 'function') {
+          result.catch(() => undefined)
+        }
+      } catch { /* the observer never affects this request */ }
+    })
   }
 
   const server = createServer(async (req, res) => {
@@ -491,6 +521,11 @@ export async function createSignedRelayBridge(input) {
         }
       }
       res.end()
+      // The answer is complete and delivered: this is the only place a "finished"
+      // turn is observable. A truncated stream throws above and never reaches
+      // here, and a client hang-up breaks out with `res.destroyed`, so neither is
+      // reported as a completed conversation.
+      if (!res.destroyed) notifyTurnComplete(request.model)
     } catch {
       // No message, cause, or upstream text leaves this module.
       if (!res.headersSent) send(res, 502, FAILURE_BODY)
@@ -521,6 +556,9 @@ export async function createSignedRelayBridge(input) {
       upstreamKey = ''
       // Release the resolver too: nothing can ask for a fresh pool afterwards.
       resolvePool = null
+      // Release the observer: a request finishing after `close` must not report a
+      // turn against a session that no longer exists.
+      onTurnComplete = null
       // Release the key reference too. Collection is not guaranteed, but nothing
       // in this closure can reach the key object afterwards.
       privateKey = null

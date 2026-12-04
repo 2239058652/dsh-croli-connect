@@ -129,3 +129,115 @@ test('the model count survives an unknown or absent value as a dash', () => {
   assert.equal(describe({ authenticated: true, modelCount: 0 }).models, '0')
   assert.equal(describe({ authenticated: true }).models, '—')
 })
+
+// ── behaviour tasks in the account view ─────────────────────────────────────
+// Live `ops/home` on 2026-12-04 carries no `checkin` event at all, only
+// behaviour programs. `normalizeAccount` must keep them so the card can describe
+// them; before this it returned an empty list and the card said "暂无签到任务"
+// on an account that simply had nothing to check in.
+
+test('behaviour programs survive normalisation with their reward and period', () => {
+  const view = normalizeAccount({
+    balance: 10420,
+    trial: null,
+    checkinTasks: [],
+    tasks: [
+      { id: 2, name: '每日首次对话', eventKey: 'agent_turn_completed', progress: 0, target: 1,
+        settled: false, rewardCredits: 200, periodUnit: 'daily' },
+      { id: 4, name: '导入本地会话', eventKey: 'conversations_imported', progress: 0, target: 1,
+        settled: false, rewardCredits: 100, periodUnit: 'once' },
+    ],
+    claimableCount: 0,
+    updatedAt: '2026-12-04T01:30:00.000Z',
+  })
+  assert.equal(view.tasks.length, 2)
+  assert.deepEqual(view.tasks.map(t => t.eventKey), ['agent_turn_completed', 'conversations_imported'])
+  assert.deepEqual(view.tasks.map(t => t.rewardCredits), [200, 100])
+  assert.deepEqual(view.tasks.map(t => t.periodUnit), ['daily', 'once'])
+  assert.equal(view.tasks[0].settled, false)
+  assert.equal(view.checkinTasks.length, 0, 'the retired list stays empty')
+})
+
+test('a malformed behaviour program is dropped, not fatal', () => {
+  const view = normalizeAccount({
+    balance: 1, trial: null, checkinTasks: [], taskError: null,
+    tasks: [
+      { id: 2, name: 'ok', eventKey: 'agent_turn_completed', progress: 0, target: 1, rewardCredits: 200 },
+      { id: null, name: 'bad id', eventKey: 'x', progress: 0, target: 1 },
+      { id: 5, name: 'bad progress', eventKey: 'y', progress: 'nope', target: 1 },
+      null,
+    ],
+    updatedAt: '2026-12-04T01:30:00.000Z',
+  })
+  assert.deepEqual(view.tasks.map(t => t.id), [2])
+})
+
+test('an absent task list and a task read failure both stay null-safe', () => {
+  const empty = normalizeAccount({ balance: 1, trial: null, checkinTasks: [], updatedAt: null })
+  assert.deepEqual(empty.tasks, [], 'a Host without the field yields an empty list')
+  assert.equal(empty.claimableCount, null)
+  assert.equal(empty.taskError, null)
+
+  const failed = normalizeAccount({
+    balance: 1, trial: null, checkinTasks: [], tasks: [],
+    taskError: 'timeout', updatedAt: null,
+  })
+  assert.equal(failed.taskError, 'timeout', 'the failure is carried so it can be shown')
+  assert.deepEqual(failed.tasks, [])
+})
+
+// ── the invite popup's view model ───────────────────────────────────────────
+
+const normalizeInvites = clientFunction('normalizeInvites', 'record')
+
+const LIVE_INVITES = {
+  code: 'IZNKVWLYAT',
+  url: 'https://www.croli.net/invite/?code=IZNKVWLYAT',
+  inviterRewardCredits: 1000,
+  inviteeRewardCredits: 500,
+  completedCount: 1,
+  totalRewardCredits: 2500,
+  hasMore: false,
+  codeError: null,
+  listError: null,
+  items: [
+    { id: 2721, status: 'pending', rewardCredits: null, withheld: false,
+      createdAt: '2026-12-02T05:34:57.414Z', completedAt: null, invitee: '兴 韩' },
+    { id: 1232, status: 'completed', rewardCredits: 2500, withheld: false,
+      createdAt: '2026-11-28T04:43:17.444Z', completedAt: '2026-11-28T04:44:12.772Z', invitee: '' },
+  ],
+}
+
+test('the popup keeps the upstream status, which explains a missing reward', () => {
+  const view = normalizeInvites(LIVE_INVITES)
+  assert.equal(view.code, 'IZNKVWLYAT')
+  assert.equal(view.completedCount, 1)
+  assert.equal(view.totalRewardCredits, 2500)
+
+  const pending = view.items.find(x => x.id === 2721)
+  // Prettifying `pending` into something friendlier would hide the actual reason.
+  assert.equal(pending.status, 'pending')
+  assert.equal(pending.rewardCredits, null, 'null is "not paid yet", never 0')
+  assert.equal(pending.withheld, false)
+  assert.equal(pending.invitee, '兴 韩')
+
+  const paid = view.items.find(x => x.id === 1232)
+  assert.equal(paid.status, 'completed')
+  assert.equal(paid.rewardCredits, 2500)
+})
+
+test('a malformed invite row is dropped and a missing payload is safe', () => {
+  const view = normalizeInvites({ items: [{ id: null }, { id: 5, status: 'pending' }, null, 'x'] })
+  assert.deepEqual(view.items.map(x => x.id), [5], 'only the well-formed row survives')
+
+  const none = normalizeInvites(null)
+  assert.deepEqual(none.items, [])
+  assert.equal(none.code, '')
+  assert.equal(none.codeError, null)
+})
+
+test('a half-read invite panel still reports which half failed', () => {
+  const view = normalizeInvites({ ...LIVE_INVITES, code: '', codeError: 'http_error' })
+  assert.equal(view.codeError, 'http_error')
+  assert.equal(view.items.length, 2, 'the history is still shown')
+})

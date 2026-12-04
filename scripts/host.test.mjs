@@ -155,6 +155,7 @@ test('apply registers one empty provider route and the management routes', () =>
     `${API_PREFIX}/check-auth`,
     `${API_PREFIX}/check-in`,
     `${API_PREFIX}/icon`,
+    `${API_PREFIX}/invites`,
     `${API_PREFIX}/login`,
     `${API_PREFIX}/logout`,
     `${API_PREFIX}/models`,

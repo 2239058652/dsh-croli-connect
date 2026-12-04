@@ -3,7 +3,7 @@
 把 Croli 的模型服务接进 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的私有 DSH 插件：
 纯 JavaScript 实现浏览器授权、设备签名、服务池查询和会话续期，**不启动、不依赖、也不打包任何 Croli 原生程序**。
 
-> 状态（2026-11-29）：纯 JS 版本已真实完成浏览器 PKCE 首次登录、私有令牌轮换保存、服务池查询与生成，并通过正式 `PrivateSessionStore`、`DirectSession` 与生产适配器验收。启动时自动恢复已保存登录并重建模型池（重启实测有效）。图片输入已用 `DeepSeek-V4.1-Flash` 真实请求验证通过（HTTP 200，模型正确识别测试图颜色）。`grok-4.6` 因上游无可用渠道（`503 No available channel`）已从目录中剔除，不再展示。完整本地回归 204/204 通过。自然到期后的长期无人值守运行仍未实测。
+> 状态（2026-11-29）：纯 JS 版本已真实完成浏览器 PKCE 首次登录、私有令牌轮换保存、服务池查询与生成，并通过正式 `PrivateSessionStore`、`DirectSession` 与生产适配器验收。启动时自动恢复已保存登录并重建模型池（重启实测有效）。图片输入已用 `DeepSeek-V4.1-Flash` 真实请求验证通过（HTTP 200，模型正确识别测试图颜色）。`grok-4.6` 因上游无可用渠道（`503 No available channel`）已从目录中剔除，不再展示。完整本地回归 245/245 通过。自然到期后的长期无人值守运行仍未实测。
 
 ## 它做什么
 
@@ -85,6 +85,7 @@ Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.cr
 | POST | `/set-model` | `{modelId,enabled}`；先保存选择，再更新 DSH 模型目录，不发模型请求 |
 | GET | `/account` | 缓存的积分与签到状态；尚未查询的余额为 `null`，不补零 |
 | POST | `/refresh-account` | 查询 Croli 余额与当前签到任务；允许自动续期，不发聊天 |
+| POST | `/invites` | `{invites}`；读邀请码（`rotate:false`，不轮换）与邀请记录。只在打开邀请弹窗时调用 |
 | POST | `/check-in` | `{taskId}`；先确认当前任务确为可用签到，再至多提交一次；领取成功后的刷新失败不伪报领取失败 |
 | GET | `/icon` | 提供包内原 PNG 图标，不访问客户端安装目录 |
 | POST | `/start` | 启用连接（纯开关，不启动进程、不联网） |
@@ -112,17 +113,55 @@ Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.cr
 
 `authorizationUrl` 只出现在 `/login` 的一次性回复里：不写 console、不写 storage、不进 `status`；卡片也不 `window.open`（避免异步弹窗被拦截），只显示一个由用户自己点击的链接。
 
-## 积分与签到
+## 积分与任务
 
-积分和签到使用 Croli 第一方 0.0.19 前端中确认的接口：`GET /credits/v1/account/balance`、`GET /credits/v1/ops/home` 和 `POST /credits/v1/ops/checkin`（`{taskId}`），共用本插件的私有会话，不需要启动或读取已安装的客户端。
+积分和任务使用 Croli 第一方 0.0.19 前端中确认的接口：`GET /credits/v1/account/balance`、`GET /credits/v1/ops/home` 和 `POST /credits/v1/ops/checkin`（`{taskId}`），共用本插件的私有会话，不需要启动或读取已安装的客户端。
+
+**上游在 2026-12-04 前后更换了任务类型。** 现在 `ops/home` 不再返回任何 `eventKey === "checkin"` 的签到任务，取而代之的是两个行为型任务：
+
+| 任务 | `eventKey` | 奖励 | 周期 |
+|---|---|---|---|
+| 每日首次对话 | `agent_turn_completed` | 200 积分 | 每日 |
+| 导入本地会话 | `conversations_imported` | 100 积分 | 一次性 |
+
+行为型任务**不会**因为调用一次模型就自动到账：实测 `trial.usedCredits` 已变成 1，但 `progress` 仍是 `0/1`。结算需要两步：
+
+1. `POST /credits/v1/ops/events` `{eventKey, eventId, metadata}` —— 上报完成事件；
+2. 若上报后任务落到 `claimable`，再 `POST /credits/v1/ops/tasks/{id}/claim` `{milestoneIndex: 0, periodKey}`。
+
+本插件在**模型请求真正成功返回之后**自动完成这两步（挂在签名桥写完整个响应体的位置，失败、中断、客户端断开的请求一律不算），无需点击。
+
+- `eventId` 由账号标识（JWT `sub`）与该任务自己的 `periodKey` 派生并取哈希，同一天重复对话得到同一个 id，靠服务端去重防止重复计数；id 里不含令牌。**令牌读不到 `sub` 时用常量而不是拿令牌本身做哈希**：Clerk 的 access token 约每小时轮换一次，拿令牌做哈希会让每次轮换都产生新的 eventId，同一天的第二次上报就会被当成新事件、可能重复计数。
+- 已完成（`settled`）的任务不再上报，不产生任何写请求。
+- 上报或领取失败**不会**抛出，也不会写进卡片的错误区：对话已经拿到回答，积分问题不该变成一次失败的对话。
+- 卡片上这两个任务只读展示（名称、进度、奖励），没有按钮。
+
+**未验证**：这两个写接口的请求/响应形状来自独立实现（`MYCF711/magpie-croli` 的 `recordDailyConversation`），**没有在本插件的账号上真实调用过**——按用户要求不对真实账号做写操作试探。因此首次真实触发时可能出现形状不符，届时会以 `status: "failed"` 静默返回，不影响对话，但积分不会到账。
+
+**旧签到已失效**：`POST /ops/checkin` 仍然保留在代码与路由中（上游若恢复 `checkin` 任务即自动可用），但当前没有任务会用到它。`GET /ops/events` 返回 405，确认该路径存在且要求 POST。
+
+### 邀请
+
+卡片上有一个「邀请」按钮，点开是**弹窗**，不占用面板空间。内容：邀请码、分享链接、每邀请奖励、已到账人数、累计奖励，以及每位被邀请人的表格（人、状态、奖励、时间）。
+
+只读，只在打开时查一次：
+
+- `POST /credits/v1/invite/code` 固定 `{rotate: false}` —— 官方「读取或首次创建」形态，插件**从不**用 `rotate: true`；
+- `GET /credits/v1/invite/list?limit=50` —— 纯 GET。
+
+**状态码原样显示**：`completed` 显示为「已到账」，`pending` 显示为「待完成」并附一句说明。这不是美化，而是因为 `pending` 正是「为什么没到账」的答案——**对方还没满足结算条件**（通常是没通过邀请链接完成新注册），不是奖励被扣下。`rewardCredits` 为 `null` 表示尚未发放，不显示成 0。
+
+两半独立：邀请码读失败仍显示邀请记录，反之亦然，各自带一行失败提示；只有两半都失败才整体报错。
+
+**已实测**（2026-12-04，真实账号）：`code: IZNKVWLYAT`、`inviterRewardCredits: 1000`、`completedCount: 1`、`totalRewardCredits: 2500`，两条记录（1 条 `completed` 2500 积分、1 条 `pending`）均正确解析。
 
 - 未查询的余额显示为未查询；没有返回真实余额时不会伪造为零。
-- 只列出服务器返回的签到任务；提交前再次确认当前任务可用，未知、已完成或不可领取的任务不会提交。
+- 手动签到（若上游恢复 `checkin` 任务）：只列出服务器返回的签到任务；提交前再次确认当前任务可用，未知、已完成或不可领取的任务不会提交。
 - 签到至多发送一次，不自动重试。签到已经成功但后续查询失败时，保留成功结果并单独提示刷新失败。
 - **余额自动恢复**：启动时先显示 `account.json` 里上次的数字（并标注更新时间），确认已登录后**后台静默查一次**并更新。这个后台查询排在「会话确认 → 模型池发布」之后，不会与登录流程竞争；失败只写 debug 日志，保留屏上的旧数字，不改 `status.error`。
-- **签到仍然只由点击触发**：启动的自动查询只读余额与任务列表，不会替你签到。
+- **任务列表读取失败不牵连余额**：余额、签到任务、行为任务三者各自独立，任一失败只写自己的错误字段并保留先前列表。
 - 金额按精确值显示（`10,120`），不缩写为 `10K`；只有上下文/输出这类容量数字才用 K/M。
-- 接口已做静态源码核对与本地测试；**真实查询余额与真实签到均已实测通过**（2026-11-30 签到成功获 120 积分）。
+- 接口已做静态源码核对与本地测试；**真实查询余额与真实签到均已实测通过**（2026-11-30 签到成功获 120 积分）。行为任务的自动上报**尚未真实验证**（见上）。
 
 ## 配置
 
@@ -250,15 +289,15 @@ Croli 客户端可以卸载：当前运行不读取其安装目录、进程或�
 ## 测试
 
 ```sh
-node scripts/controller.test.mjs             # 69 项
+node scripts/controller.test.mjs             # 79 项
 node scripts/model-preferences.test.mjs      #  4 项
-node scripts/croli-account.test.mjs          # 12 项
+node scripts/croli-account.test.mjs          # 28 项
 node scripts/host.test.mjs                   # 15 项
 node scripts/provider-stream.test.mjs        # 13 项
 node scripts/device-signing.test.mjs         # 10 项
 node scripts/device-registration.test.mjs    #  4 项
 node scripts/native-relay-client.test.mjs    #  4 项
-node scripts/signed-relay-bridge.test.mjs    # 17 项
+node scripts/signed-relay-bridge.test.mjs    # 26 项
 node scripts/direct-session.test.mjs         #  6 项
 node scripts/private-session-store.test.mjs  #  8 项
 node scripts/device-login.test.mjs           #  6 项
@@ -266,10 +305,10 @@ node scripts/device-registry.test.mjs        #  7 项
 node scripts/proxy-chat-once.test.mjs        #  4 项
 node scripts/browser-login.test.mjs          #  5 项
 node scripts/account-cache.test.mjs          # 10 项
-node scripts/client-account-view.test.mjs    # 10 项
+node scripts/client-account-view.test.mjs    # 16 项
 ```
 
-合计 **204 项**（直接依次运行上列 17 个文件，全 pass；受限沙箱不要使用包管理器包装测试），全部本地 fixture：只用假凭据、临时目录和自建回环 HTTP/SSE 服务，无外网、不启动真实 Croli、不碰真实账号。`device-login.test.mjs` 的 6 项仍保留，用途是给 `userinfo` 等共享逻辑做委托验证——设备码的 `startLogin` 目前不从 Host 调用，不是现行登录方式。
+合计 **245 项**（直接依次运行上列 17 个文件，全 pass；受限沙箱不要使用包管理器包装测试），全部本地 fixture：只用假凭据、临时目录和自建回环 HTTP/SSE 服务，无外网、不启动真实 Croli、不碰真实账号。`device-login.test.mjs` 的 6 项仍保留，用途是给 `userinfo` 等共享逻辑做委托验证——设备码的 `startLogin` 目前不从 Host 调用，不是现行登录方式。
 
 `client-account-view.test.mjs` 从 `client/index.js` 源码里取函数求值，测的是浏览器实际运行的那份代码，不是复制品。切换账号相关的用例覆盖：退出登录的顺序（先撤授权 → 再撤模型 → 删会话）、删除失败时不谎报已退出登录、`auth-session.pending` 一并清除、被拒的设备重置不误撤正在用的模型、重置后能重新注册且 `deviceId` 确实变了、以及两个动作在 loopback / 方法 / 跨站三方面的拒绝。
 
@@ -293,6 +332,8 @@ Node 的 `node --test` 聚合模式在本机沙箱下可能需要 `--test-isolat
 - 模型可用性过滤：`grok-4.6` 不出现在目录里；整条资源全是不可用模型时不产生空路由。
 - 按模型输出上限：`DeepSeek-V4.1-Flash` 取 384000，其余取 128000，无实测值的模型回落到配置预算。
 - 请求体上限：超限的 body 返回 **400**（不是 413）且在错误里报出实际字节数与上限、明确说「不是模型上下文限制」；2 MiB 的会话能正常转发（旧上限下会失败）；1 MiB 满尺寸图片的 base64（1,398,104 字符）能被接受而不是被请求体上限误拒。`MAX_BODY` / `MAX_IMAGE_PART` 已导出，测试直接 `import` 断言数值，不再正则解析源码——旧写法在 `8_388_608`、`8 << 20` 这类等价拼法下会把值读成 `8`，换成这些写法测试就会误报。
+- 对话完成观测：只有成功的响应才上报一次（失败、流截断、客户端断开、桥已关闭都不上报）；并发 3 个请求各上报一次；model 名称一路传到事件元数据——这些都逐个断言。
+- 令牌轮换不改 eventId：两次上报之间换一个 access token，id 必须相同；并把旧实现（拿令牌做哈希）反向验证过，退回它会立刻失败 2 项。
 - 图片卸载量子：`imageOffloadCountQuantum` 通过生产 `createProfileFactory` 断言为正整数且不超过 `maxRequestImages`——`0` 会让 `requiredImageOffload` 的删除循环用 `NaN` 比较、把请求里**所有**图片一次性卸掉。
 - 切换账号：`/logout` 的顺序是撤销进行中的授权 → 清空模型池与池密钥 → 删除会话 → 清空余额缓存；删除失败时（`refresh_locked`）如实回 502，且**不**报告成已退出登录（`auth.json` 还在，下一次检查认证会当场矛盾），但已释放的池密钥不会复活；`/reset-device` 先删文件再撤模型桥，因此被拒时（`registration_locked`）不会关掉正在用的模型，也不改变登录状态；两个动作都拒绝非 loopback、错误方法与跨站请求。
 

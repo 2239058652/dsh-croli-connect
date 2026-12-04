@@ -534,3 +534,212 @@ test('a full-size image is accepted, not rejected by the request-body cap', asyn
     await bridge.close()
   }
 })
+
+// ── the finished-turn observer ──────────────────────────────────────────────
+// The daily credit task pays for a *completed* conversation, so the bridge is the
+// only place that can say one happened: it is where the answer is fully written
+// out. These pin when it must and must not fire.
+
+test('a delivered answer reports exactly one finished turn', async () => {
+  const { fetch } = sseTransport()
+  let turns = 0
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+    onTurnComplete: () => { turns += 1 },
+  })
+  try {
+    const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    assert.equal(response.status, 200)
+    await response.text()
+    // The observer is deferred to a microtask so nothing about the response waits
+    // on it; give it its turn before counting.
+    await new Promise(done => setTimeout(done, 10))
+    assert.equal(turns, 1, 'one request, one reported turn')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a failed upstream, a rejected body, and a refused model report nothing', async () => {
+  let turns = 0
+  const observer = () => { turns += 1 }
+
+  // Upstream 5xx: the caller gets a failure, so no turn happened.
+  const failing = sseTransport(503)
+  const failed = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+    fetch: failing.fetch, onTurnComplete: observer,
+  })
+  try {
+    const response = await post(failed.endpoint, failed.apiKey, BASE_BODY)
+    assert.equal(response.status, 503)
+    await response.text()
+  } finally {
+    await failed.close()
+  }
+
+  // A model this bridge does not serve is refused before any upstream byte.
+  const ok = sseTransport()
+  const bounded = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+    fetch: ok.fetch, onTurnComplete: observer,
+  })
+  try {
+    const unknown = await post(bounded.endpoint, bounded.apiKey, { ...BASE_BODY, model: 'not-in-pool' })
+    assert.equal(unknown.status, 400)
+    await unknown.text()
+  } finally {
+    await bounded.close()
+  }
+
+  await new Promise(done => setTimeout(done, 10))
+  assert.equal(turns, 0, 'no answer means no completed turn')
+})
+
+test('a truncated upstream stream reports nothing, and the request still fails', async () => {
+  // A stream that dies mid-answer is the case the reward must not cover.
+  const fetch = async () => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"par'))
+        controller.error(new Error('upstream died'))
+      },
+    })
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  let turns = 0
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+    onTurnComplete: () => { turns += 1 },
+  })
+  try {
+    await post(bridge.endpoint, bridge.apiKey, BASE_BODY).then(r => r.text()).catch(() => undefined)
+  } finally {
+    await bridge.close()
+  }
+  await new Promise(done => setTimeout(done, 10))
+  assert.equal(turns, 0, 'a broken answer is not a completed conversation')
+})
+
+test('a throwing or rejecting observer cannot break the request', async () => {
+  for (const observer of [
+    () => { throw new Error('observer exploded') },
+    async () => { throw new Error('observer rejected') },
+  ]) {
+    const { fetch } = sseTransport()
+    const bridge = await createSignedRelayBridge({
+      key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+      fetch, onTurnComplete: observer,
+    })
+    try {
+      const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+      assert.equal(response.status, 200)
+      const text = await response.text()
+      assert.ok(text.includes('hi'), 'the answer is delivered regardless')
+    } finally {
+      await bridge.close()
+    }
+  }
+  // Nothing escaped to an unhandled rejection.
+  await new Promise(done => setTimeout(done, 10))
+})
+
+test('closing the bridge releases the observer', async () => {
+  const { fetch } = sseTransport()
+  let turns = 0
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+    fetch, onTurnComplete: () => { turns += 1 },
+  })
+  await bridge.close()
+  await new Promise(done => setTimeout(done, 10))
+  assert.equal(turns, 0, 'a closed bridge reports nothing')
+})
+
+test('concurrent answers each report exactly once', async () => {
+  // One request, one report. The observer is per finished response, never shared
+  // state that could collapse several answers into one report (or fire twice).
+  const { fetch, calls } = sseTransport()
+  let turns = 0
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+    fetch, onTurnComplete: () => { turns += 1 },
+  })
+  try {
+    await Promise.all([
+      post(bridge.endpoint, bridge.apiKey, BASE_BODY).then(r => r.text()),
+      post(bridge.endpoint, bridge.apiKey, BASE_BODY).then(r => r.text()),
+      post(bridge.endpoint, bridge.apiKey, BASE_BODY).then(r => r.text()),
+    ])
+    await new Promise(done => setTimeout(done, 50))
+    assert.equal(calls.length, 3)
+    assert.equal(turns, 3, 'three answers, three reports')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a request still in flight when the bridge closes reports nothing', async () => {
+  // Closing revokes the session; a late answer must not report a turn against a
+  // session that no longer exists.
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const fetch = async () => {
+    const stream = new ReadableStream({
+      async start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'))
+        await gate
+        controller.close()
+      },
+    })
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  let turns = 0
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+    fetch, onTurnComplete: () => { turns += 1 },
+  })
+  const pending = post(bridge.endpoint, bridge.apiKey, BASE_BODY).then(r => r.text()).catch(() => 'aborted')
+  await new Promise(done => setTimeout(done, 50))
+  await bridge.close()
+  release()
+  await pending
+  await new Promise(done => setTimeout(done, 80))
+  assert.equal(turns, 0, 'a revoked bridge never reports')
+})
+
+test('the observer is not invoked more than once for a single request', async () => {
+  // The reporting call is idempotent by event id, but a double invocation would
+  // still be two HTTP round trips; count them at the observer boundary.
+  const { fetch } = sseTransport()
+  const seen = []
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+    fetch, onTurnComplete: () => { seen.push('turn') },
+  })
+  try {
+    await post(bridge.endpoint, bridge.apiKey, BASE_BODY).then(r => r.text())
+    await new Promise(done => setTimeout(done, 50))
+    assert.equal(seen.length, 1, 'exactly one report for one finished request')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('the observer is told which model answered', async () => {
+  // Without this the event metadata would always record `unknown`, losing the one
+  // detail that makes a stray report diagnosable.
+  const { fetch } = sseTransport()
+  const models = []
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+    fetch, onTurnComplete: model => { models.push(model) },
+  })
+  try {
+    await post(bridge.endpoint, bridge.apiKey, BASE_BODY).then(r => r.text())
+    await new Promise(done => setTimeout(done, 50))
+    assert.deepEqual(models, [PLAIN_MODEL], 'the model the request addressed is forwarded')
+  } finally {
+    await bridge.close()
+  }
+})
