@@ -726,6 +726,135 @@ test('the observer is not invoked more than once for a single request', async ()
   }
 })
 
+/**
+ * One turn whose client hangs up the moment it has the completion sentinel,
+ * while the upstream tail is still open — the ordering a real turn sees. The
+ * OpenAI SDK ends its stream at `[DONE]` and cancels the response body, and
+ * DSH's adapter aborts its fetch in a `finally` right after, so the loopback
+ * socket is gone before the bridge reads the upstream EOF. Returns how many
+ * times the finished-turn observer fired.
+ */
+async function turnsAfterClientHangUp(chunks, options = {}) {
+  const {
+    model = PLAIN_MODEL,
+    path = '/chat/completions',
+    body = BASE_BODY,
+    stopOn = '[DONE]',
+  } = options
+  let releaseUpstream
+  const upstreamDone = new Promise(resolve => { releaseUpstream = resolve })
+  const fetch = async () => {
+    const stream = new ReadableStream({
+      async start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk))
+        await upstreamDone
+        controller.close()
+      },
+    })
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  let turns = 0
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [model] },
+    fetch, onTurnComplete: () => { turns += 1 },
+  })
+  try {
+    const controller = new AbortController()
+    const response = await globalThis.fetch(`${bridge.endpoint}${path}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bridge.apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let text = ''
+    while (!text.includes(stopOn)) {
+      const { done, value } = await reader.read()
+      if (done) break
+      text += decoder.decode(value, { stream: true })
+    }
+    assert.ok(text.includes(stopOn), 'the sentinel reached the client')
+    // Hang up exactly like the SDK does, before the upstream stream ends, and
+    // give the loopback socket time to actually close before the upstream tail
+    // arrives.
+    await reader.cancel()
+    controller.abort()
+    await new Promise(done => setTimeout(done, 100))
+    releaseUpstream()
+    await new Promise(done => setTimeout(done, 50))
+    return turns
+  } finally {
+    await bridge.close()
+  }
+}
+
+test('a client that hangs up right after the completion sentinel still reports the turn', async () => {
+  // Gating the report on `!res.destroyed` after the copy loop lost almost every
+  // real turn; the sentinel is the moment the answer is complete, so the report
+  // has to be made there instead.
+  const turns = await turnsAfterClientHangUp([
+    'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ])
+  assert.equal(turns, 1, 'the completed answer is reported even though the client hung up')
+})
+
+test('a completion sentinel split across two upstream reads is still recognised', async () => {
+  // The tail buffer exists for exactly this: a sentinel cut by a read boundary.
+  const turns = await turnsAfterClientHangUp([
+    'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DO',
+    'NE]\n\n',
+  ])
+  assert.equal(turns, 1, 'a split sentinel completes the turn')
+})
+
+test('a sentinel followed by a long payload in the same read still completes the turn', async () => {
+  // Matching happens on the whole window (tail + this read), not on the trimmed
+  // tail: otherwise a sentinel with more than 64 characters after it in the same
+  // read would fall out of the window before it was ever tested.
+  const turns = await turnsAfterClientHangUp([
+    'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+    `data: [DONE]\n\n${'x'.repeat(200)}`,
+  ])
+  assert.equal(turns, 1, 'a sentinel with trailing bytes is still a completion')
+})
+
+test('an error event before the sentinel is not reported as a completed turn', async () => {
+  // A 200 stream can carry a fatal error and still end; the client throws on it,
+  // so reporting that turn would credit a conversation the user never got.
+  const turns = await turnsAfterClientHangUp([
+    'data: {"error":{"message":"upstream exploded"}}\n\n',
+    'data: [DONE]\n\n',
+  ])
+  assert.equal(turns, 0, 'an errored answer is not a completed conversation')
+})
+
+test('a null error member does not suppress a real completion', async () => {
+  // `"error": null` is not an error; a gateway that leads every chunk with it
+  // must not silence the report for every turn.
+  const turns = await turnsAfterClientHangUp([
+    'data: {"error":null,"id":"1","choices":[{"delta":{"content":"hi"}}]}\n\n',
+    'data: {"error":null,"id":"1","choices":[]}\n\ndata: [DONE]\n\n',
+  ])
+  assert.equal(turns, 1, 'a null error member is not a failure')
+})
+
+test('a Claude stream that ends at message_stop reports the turn after the client hangs up', async () => {
+  // Messages is the other reachable protocol (claude-opus-5.5); its completion
+  // event is `event: message_stop`, not `[DONE]`.
+  const turns = await turnsAfterClientHangUp([
+    'event: message_start\ndata: {"type":"message_start"}\n\n',
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ], {
+    model: 'claude-opus-5.5',
+    path: '/messages',
+    body: { model: 'claude-opus-5.5', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+    stopOn: 'message_stop',
+  })
+  assert.equal(turns, 1, 'message_stop completes a Messages turn')
+})
+
 test('the observer is told which model answered', async () => {
   // Without this the event metadata would always record `unknown`, losing the one
   // detail that makes a stray report diagnosable.

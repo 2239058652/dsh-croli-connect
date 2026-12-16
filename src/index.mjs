@@ -289,7 +289,19 @@ export function createProfileFactory(options) {
       // exactly as many as the budget requires, oldest first.
       imageOffloadCountQuantum: 1,
       requestImagePixelBudget: 4_194_304,
-      requestImageMaxBytes: 1_048_576,
+      // These two are the *resolved* profile fields the adapter reads, not the
+      // configuration inputs `requestImageMaxBytes` / `requestImageBudgetCount`.
+      // `requestImageBudgetCount` had been left out, so the library's own
+      // defaulting never ran and `resolveImageRequestBudget` divided by
+      // `undefined`: the per-image cap became `NaN`, and the attachment store
+      // refused every image request with
+      // `INVALID_ATTACHMENT_REF: Image request maxImageBytes must be a positive
+      // integer.` after the DSH 0.3.0 upgrade. One equal share of the 1 MiB
+      // aggregate is 768 KiB of raw bytes — the same effective per-image cap
+      // that aggregate already imposed, since the aggregate is counted in
+      // base64 (`ceil(768 KiB / 3) * 4 = 1 MiB`).
+      maxImageBytes: 1_048_576,
+      requestImageBudgetCount: 1,
       piProvider: buildProvider(route),
     }
   }
@@ -403,7 +415,7 @@ export function apply(ctx, config = {}) {
   // that unlocks the daily credit task. The bridge picks this up on its next
   // request and is guarded against throws on both ends; `undefined` while the
   // session is signed out is fine, the controller answers `unsupported`.
-  conversationReporter = () => controller.reportConversation()
+  conversationReporter = model => controller.reportConversation(model)
 
   // The configurable-provider directory points at this plugin's own profile row.
   const settingsNs = ctx.fiber?.entry?.options?.id ?? PROVIDER_ROUTE

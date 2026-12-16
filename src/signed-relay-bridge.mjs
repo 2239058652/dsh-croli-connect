@@ -52,9 +52,10 @@ export const MAX_BODY = 8 * 1_048_576
  *
  * Kept separate from `MAX_BODY` on purpose: the two answer different questions.
  * `MAX_BODY` bounds one whole request; this bounds one image part, and it has to
- * line up with what the adapter actually sends. The profile normalises every
- * request image to at most 1 MiB (`requestImageMaxBytes`), and base64 inflates
- * that to `ceil(1048576 / 3) * 4 = 1_398_104` characters before the `data:` prefix.
+ * line up with what the adapter actually sends. The profile caps every request
+ * image at 768 KiB of raw bytes (`maxImageBytes`, one 1 MiB base64 share of
+ * `maxRequestImageBytes`), and the older 1 MiB per-image setting inflated to
+ * `ceil(1048576 / 3) * 4 = 1_398_104` characters before the `data:` prefix.
  * A cap of 1 MiB therefore rejected a *legitimate* full-size image; 2 MiB admits
  * the largest one the adapter can produce with room for the `data:image/...;base64,`
  * prefix.
@@ -114,6 +115,44 @@ const oversizeBody = size => JSON.stringify({
 })
 /** Preserve the previous default only when no explicit thinking control arrived. */
 const DEEPSEEK_MODEL = 'DeepSeek-V4.1-Flash'
+
+/**
+ * The last SSE event each protocol sends before an answer is complete.
+ *
+ * A finished turn has to be observed on the client side of this bridge, and the
+ * client never waits for the upstream socket to close: the OpenAI SDK ends its
+ * stream the instant it parses `data: [DONE]` and cancels the response body, and
+ * DSH's adapter aborts its fetch in a `finally` right after. Both destroy this
+ * loopback socket while the bridge is still waiting for the upstream tail, so
+ * "the copy loop ended and `res.destroyed` is false" was already false for
+ * almost every real turn — the report simply never ran, which is why the daily
+ * conversation task looked like it completed only sometimes.
+ *
+ * The sentinel is the point where the answer is known to be complete, and it is
+ * seen before the client can hang up: report there, not after the copy loop.
+ * A gateway that sends no sentinel still reports the old way, when the upstream
+ * stream ends with the client still connected.
+ */
+const COMPLETION_SENTINELS = new Map([
+  [CHAT_PATH, /(?:^|\n)data:\s*\[DONE\]\s*(?:\r?\n|$)/u],
+  [MESSAGES_PATH, /(?:^|\n)event:\s*message_stop\s*(?:\r?\n|$)/u],
+  [RESPONSES_PATH, /(?:^|\n)event:\s*response\.(?:completed|done|incomplete)\s*(?:\r?\n|$)/u],
+])
+/**
+ * A fatal SSE error event, which makes a later completion sentinel meaningless.
+ *
+ * A 200 response can still carry an error mid-stream and then end; the client
+ * throws on it, so that turn is not a completed conversation and must not be
+ * reported. Only the event line, or an `error` member that opens the data object
+ * with a non-empty value, counts — a chunk that carries `"error": null` (even
+ * first) does not.
+ */
+const ERROR_EVENT = /(?:^|\n)(?:event:\s*error\s*(?:\r?\n|$)|data:\s*\{\s*"error"\s*:\s*(?:"[^"]+"|\{|\[))/u
+/**
+ * How much of the previous chunk is kept so a sentinel split across two reads
+ * still matches. Comfortably longer than the longest pattern above.
+ */
+const SENTINEL_TAIL = 64
 
 function bad(code) {
   throw Object.assign(new Error(`signed relay bridge: ${code}`), { code })
@@ -293,7 +332,8 @@ export async function createSignedRelayBridge(input) {
   if (typeof transport !== 'function') bad('bad_fetch')
   if (input.resolvePool !== undefined && typeof input.resolvePool !== 'function') bad('bad_resolve_pool')
   // Optional observer for "one model request finished successfully". Called at
-  // most once per request, and never for a failure, an abort, or a client hang-up.
+  // most once per request, and never for a failure, an abort, or a client
+  // hang-up before the answer completed.
   if (input.onTurnComplete !== undefined && typeof input.onTurnComplete !== 'function') bad('bad_on_turn_complete')
 
   // The caller's objects are read once and never bound to a name that the
@@ -514,18 +554,43 @@ export async function createSignedRelayBridge(input) {
       })
       // Raw bytes only: no re-encoding, and backpressure is respected so a slow
       // client cannot make this process buffer an unbounded answer.
+      const sentinel = COMPLETION_SENTINELS.get(path) ?? null
+      let reported = false
+      const reportTurn = () => {
+        if (reported) return
+        reported = true
+        notifyTurnComplete(request.model)
+      }
+      // Only the last few bytes of what was forwarded are kept, so a sentinel
+      // split across two reads still matches. Matching is done on the whole
+      // window (tail + this chunk), not on the trimmed tail: a sentinel followed
+      // by a long payload in the same read would otherwise fall out of the
+      // window before it was ever tested. latin1 keeps one byte per character:
+      // the patterns are ASCII, and a multi-byte character cut by a chunk
+      // boundary must not disturb the match.
+      let tail = ''
+      let failed = false
       for await (const chunk of upstream.body) {
         if (res.destroyed) break
+        if (sentinel !== null && !reported && !failed) {
+          // `upstream.body` yields Uint8Array, whose `toString` ignores the
+          // encoding argument, so it is wrapped before decoding.
+          const window = tail + Buffer.from(chunk).toString('latin1')
+          if (ERROR_EVENT.test(window)) failed = true
+          else if (sentinel.test(window)) reportTurn()
+          tail = window.slice(-SENTINEL_TAIL)
+        }
         if (!res.write(chunk)) {
           await once(res, 'drain', { signal: controller.signal })
         }
       }
       res.end()
-      // The answer is complete and delivered: this is the only place a "finished"
-      // turn is observable. A truncated stream throws above and never reaches
-      // here, and a client hang-up breaks out with `res.destroyed`, so neither is
-      // reported as a completed conversation.
-      if (!res.destroyed) notifyTurnComplete(request.model)
+      // Fallback for a gateway that ends the stream without a sentinel: the
+      // upstream finished and the client is still there. A truncated stream
+      // throws above and never reaches here, a hang-up before any sentinel
+      // breaks out with `res.destroyed`, and an error event disqualifies the
+      // turn, so none of those is reported as a completed conversation.
+      if (!res.destroyed && !failed) reportTurn()
     } catch {
       // No message, cause, or upstream text leaves this module.
       if (!res.headersSent) send(res, 502, FAILURE_BODY)

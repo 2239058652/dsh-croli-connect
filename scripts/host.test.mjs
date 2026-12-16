@@ -24,6 +24,7 @@ import {
   API_PREFIX,
   Config,
   CappedPiAiAdapter,
+  INERT_AUTH,
   PROVIDER_ROUTE,
   apply,
   createPiProviderFactory,
@@ -301,6 +302,64 @@ test('the image offload quantum is a legal positive value, not zero', () => {
     profile.imageOffloadCountQuantum <= profile.maxRequestImages,
     'the quantum may not exceed the image count limit',
   )
+})
+
+test('the hand-built profile resolves a usable image byte budget', () => {
+  // DSH 0.3.0's `resolveImageRequestBudget` divides `maxRequestImageBytes` by
+  // `requestImageBudgetCount` and reads the resolved `maxImageBytes` field.
+  // This profile is built by hand, so the library's defaulting and validation
+  // never run on it: an absent `requestImageBudgetCount` made the per-image cap
+  // `NaN`, and the attachment store then refused every image request with
+  // `INVALID_ATTACHMENT_REF: Image request maxImageBytes must be a positive
+  // integer.` — which is what broke image input right after the upgrade.
+  const profile = createProfileFactory({ streamIdleTimeoutMs: 120_000, maxTokensBudget: 131_072 })(
+    'croli', createPiProviderFactory(() => 'KEY'), [],
+  )
+  assert.ok(
+    Number.isSafeInteger(profile.requestImageBudgetCount) && profile.requestImageBudgetCount > 0,
+    `requestImageBudgetCount must be a positive integer, got ${profile.requestImageBudgetCount}`,
+  )
+  assert.ok(
+    profile.requestImageBudgetCount <= Math.floor(profile.maxRequestImageBytes / 4),
+    'the aggregate must allow four base64 bytes per budget share',
+  )
+  assert.ok(
+    Number.isSafeInteger(profile.maxImageBytes) && profile.maxImageBytes > 0,
+    `maxImageBytes must be a positive integer, got ${profile.maxImageBytes}`,
+  )
+  assert.equal('requestImageMaxBytes' in profile, false, 'the config input is not a resolved profile field')
+  // The exact formula the installed adapter applies to this profile.
+  const allocatedBytes = Math.floor(profile.maxRequestImageBytes / profile.requestImageBudgetCount / 4) * 3
+  const cap = Math.min(allocatedBytes, profile.maxImageBytes)
+  assert.ok(Number.isSafeInteger(cap) && cap > 0, `the adapter must compute a usable cap, got ${cap}`)
+  assert.equal(cap, 786_432, 'one 1 MiB base64 share is 768 KiB of raw bytes')
+
+  // Drive the installed adapter rather than trusting the formula above: the
+  // target it returns is exactly what the attachment store validates, and the
+  // missing field made that target's cap `NaN`.
+  const model = {
+    id: 'DeepSeek-V4.1-Flash', name: 'DeepSeek-V4.1-Flash', api: 'openai-completions',
+    provider: 'croli', baseUrl: 'http://127.0.0.1:1/v1', input: ['text', 'image'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 1_048_576, maxTokens: 384_000,
+  }
+  const provider = createPiProviderFactory(() => 'KEY')('croli', [model])
+  const adapterFor = candidate => new CappedPiAiAdapter({
+    profiles: () => new Map([['croli', { ...candidate, piProvider: provider }]]),
+    auth: INERT_AUTH,
+    resolveApiKey: async () => 'KEY',
+  }, 131_072)
+  const ref = { attachmentId: 'a', mimeType: 'image/png', width: 800, height: 600, bytes: 1000 }
+  const target = adapterFor(profile).imageRequestTarget('croli', 'DeepSeek-V4.1-Flash', ref)
+  assert.ok(
+    Number.isSafeInteger(target.maxImageBytes) && target.maxImageBytes > 0,
+    `the adapter must return a positive integer cap, got ${target.maxImageBytes}`,
+  )
+  assert.equal(target.maxImageBytes, 786_432)
+  const broken = { ...profile }
+  delete broken.requestImageBudgetCount
+  const brokenTarget = adapterFor(broken).imageRequestTarget('croli', 'DeepSeek-V4.1-Flash', ref)
+  assert.ok(!Number.isFinite(brokenTarget.maxImageBytes), 'without the budget count the cap is NaN')
 })
 
 test('the icon route serves the supplied PNG only to loopback GET requests', async () => {
