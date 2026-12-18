@@ -78,12 +78,21 @@ export const MAX_IMAGE_PART = 2 * 1_048_576
 const MAX_BUDGET = 393_216
 /** The budget used when the caller passes none at all. */
 const DEFAULT_BUDGET = 32_768
-const TIMEOUT_MS = 120_000
 /**
- * The generic refusal for every other failure on this bridge.
+ * Default maximum time the upstream may stay silent while a stream is being
+ * forwarded. This is an *idle* limit, reset by every upstream chunk, not a cap
+ * on total answer duration: reasoning models can legitimately stream for
+ * several minutes, and a fixed 120 s total deadline cuts a live answer off.
+ */
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000
+/** setTimeout cannot represent a delay above this (2^31 - 1 ms). */
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+/**
+ * The generic refusal for local bridge failures: a bad body, the wrong route,
+ * a closed bridge, or a pool lookup that failed before any upstream request.
  *
- * Deliberately opaque: it is what an upstream error, a bad body, or a closed
- * bridge answers, and none of those may leak a secret or an upstream message.
+ * Upstream HTTP errors use describeUpstreamError() instead, so a ban, a device
+ * gate, or an expired credential is visible without ever forwarding raw text.
  */
 const FAILURE_BODY = JSON.stringify({ error: { message: 'Croli model request failed' } })
 /**
@@ -113,6 +122,145 @@ const oversizeBody = size => JSON.stringify({
       + 'reduce the message history or attached images.',
   },
 })
+
+/** How much of a non-2xx upstream body may be read to extract its reason. */
+const MAX_ERROR_BODY_BYTES = 16_384
+/**
+ * Reading a failure body must not inherit the (possibly minutes-long) stream
+ * idle timeout: an error already exists, and its explanation should be quick.
+ */
+const ERROR_BODY_READ_TIMEOUT_MS = 2_000
+/** Known `x-croli-device-auth` machine codes; anything else is not echoed. */
+const DEVICE_AUTH_CODES = new Set([
+  'device_not_bound', 'device_not_found', 'missing_signature', 'bad_signature',
+  'invalid_signature', 'signature_expired', 'device_not_authorized',
+  'device_disabled', 'device_limit', 'access_denied',
+])
+
+/** Read a bounded error body; a non-2xx response must never buffer unbounded text. */
+async function readUpstreamErrorBody(response) {
+  const body = response.body
+  if (body === null || body === undefined || typeof body.getReader !== 'function') return ''
+  const reader = body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    while (total < MAX_ERROR_BODY_BYTES) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined || value === null || value.byteLength === 0) continue
+      const remaining = MAX_ERROR_BODY_BYTES - total
+      const piece = value.byteLength > remaining ? value.subarray(0, remaining) : value
+      chunks.push(Buffer.from(piece))
+      total += piece.byteLength
+      if (piece.byteLength < value.byteLength) break
+    }
+  } catch {
+    // A body that cannot be read still leaves the status and headers usable.
+  } finally {
+    try { await reader.cancel() } catch { /* the body may already be closed */ }
+  }
+  return Buffer.concat(chunks, total).toString('utf8')
+}
+
+/** Keep only a short, machine-shaped request id; never echo arbitrary header text. */
+function cleanRequestId(value) {
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  return /^[A-Za-z0-9_.:-]{1,128}$/u.test(trimmed) ? trimmed : ''
+}
+
+/**
+ * Extract only structured classification fields from a JSON error body.
+ *
+ * The raw message is inspected solely to classify known failures and, when
+ * present, to pull out a shape-limited request id. No part of it is echoed:
+ * fixed messages below make credential/PII redaction unnecessary.
+ */
+function parseUpstreamError(bodyText) {
+  const trimmed = bodyText.trim()
+  const empty = { message: '', code: '', structured: false, requestId: '' }
+  if (trimmed === '') return empty
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return empty
+    }
+    let message = ''
+    let code = ''
+    const error = parsed.error
+    if (error !== null && typeof error === 'object' && !Array.isArray(error)) {
+      if (typeof error.message === 'string') message = error.message
+      if (typeof error.code === 'string') code = error.code
+    }
+    if (message === '') {
+      for (const key of ['message', 'msg', 'detail']) {
+        if (typeof parsed[key] === 'string') { message = parsed[key]; break }
+      }
+    }
+    if (code === '' && typeof parsed.code === 'string') code = parsed.code
+    let requestId = cleanRequestId(
+      error?.request_id ?? error?.requestId ?? parsed.request_id ?? parsed.requestId,
+    )
+    if (requestId === '') {
+      const found = /request id:\s*([A-Za-z0-9_.:-]{1,128})/iu.exec(message)
+      if (found !== null) requestId = cleanRequestId(found[1])
+    }
+    return { message: message.slice(0, 2_000), code: code.trim(), structured: true, requestId }
+  } catch {
+    // HTML/plain-text responses are never parsed or forwarded.
+    return empty
+  }
+}
+
+/**
+ * Turn a non-2xx upstream response into a short, actionable message.
+ *
+ * The model call still fails with the original HTTP status, so DSH keeps its
+ * AUTH / rate-limit / server classification. The difference is that a ban, an
+ * unbound device, or an expired gateway key now says so instead of collapsing
+ * into the opaque "Croli model request failed". Only allowlisted classifications
+ * and a shape-limited request id leave the bridge; raw upstream text never does.
+ */
+function describeUpstreamError(status, bodyText, deviceAuthHeader, requestIdHeader) {
+  const { message, code, structured, requestId: bodyRequestId } = parseUpstreamError(bodyText)
+  const requestId = bodyRequestId === '' ? cleanRequestId(requestIdHeader) : bodyRequestId
+  const rid = requestId === '' ? '' : `，request id: ${requestId}`
+  const rawDeviceAuth = typeof deviceAuthHeader === 'string' ? deviceAuthHeader.trim().toLowerCase() : ''
+  const deviceAuth = rawDeviceAuth === ''
+    ? ''
+    : (DEVICE_AUTH_CODES.has(rawDeviceAuth) ? rawDeviceAuth : 'unrecognized')
+
+  if (deviceAuth !== '' && (status === 401 || status === 403)) {
+    const hint = deviceAuth === 'device_not_bound'
+      ? '当前设备未绑定该账号，请重启 Croli 官方客户端，或在插件中重置设备身份并重新注册。'
+      : '本机设备签名或客户端校验未通过，请重新登录、更新客户端或重新注册本机设备。'
+    return `Croli 设备校验失败（x-croli-device-auth: ${deviceAuth}${rid}）。${hint}`
+  }
+  const banned = structured && (
+    code === 'account_banned' || /\bUser has been banned\b/iu.test(message)
+  )
+  if (status === 403 && banned) {
+    return `Croli 账号已被封禁（HTTP 403，User has been banned${rid}）。请停止重试并联系 Croli 官方处理。`
+  }
+  const clientGate = structured && (
+    /请将\s*Croli\s*(?:升级|更新)|update\s+Croli\s+to\s+(?:the\s+)?latest|当前设备无法使用\s*Croli\s*免费模型|This device cannot use Croli free models/iu.test(message)
+  )
+  if (status === 403 && clientGate) {
+    return `Croli 拒绝了本机设备或客户端（HTTP 403${rid}）。请重启或更新 Croli 官方客户端，并检查该设备的绑定状态。`
+  }
+  if (status === 401) {
+    const reason = structured && /\bInvalid token\b/iu.test(message) ? '，Invalid token' : ''
+    return `Croli 登录或网关凭据失效（HTTP 401${reason}${rid}）。请重新登录 Croli，或检查插件的认证状态。`
+  }
+  if (status === 429) {
+    return `Croli 上游限流（HTTP 429${rid}）。请稍后重试。`
+  }
+  if (status >= 500) {
+    return `Croli 上游服务错误（HTTP ${status}${rid}）。请稍后重试。`
+  }
+  return `Croli 上游请求失败（HTTP ${status}${rid}）。`
+}
+
 /** Preserve the previous default only when no explicit thinking control arrived. */
 const DEEPSEEK_MODEL = 'DeepSeek-V4.1-Flash'
 
@@ -322,7 +470,7 @@ function prepareBody(request, defaultBudget, nativeMessages) {
  * given at start is used for the life of the bridge, exactly as before.
  *
  * @param {{ key: import('node:crypto').KeyObject, pool: { endpoint: string, apiKey: string, models: readonly string[] },
- *   maxTokensBudget?: number, fetch?: typeof globalThis.fetch,
+ *   maxTokensBudget?: number, streamIdleTimeoutMs?: number, fetch?: typeof globalThis.fetch,
  *   resolvePool?: (signal: AbortSignal) => Promise<{ endpoint: string, apiKey: string, models: readonly string[] }> }} input
  * @returns {Promise<{ endpoint: string, apiKey: string, close: () => Promise<void> }>}
  */
@@ -335,6 +483,12 @@ export async function createSignedRelayBridge(input) {
   // most once per request, and never for a failure, an abort, or a client
   // hang-up before the answer completed.
   if (input.onTurnComplete !== undefined && typeof input.onTurnComplete !== 'function') bad('bad_on_turn_complete')
+  const streamIdleTimeoutMs = input.streamIdleTimeoutMs === undefined
+    ? DEFAULT_STREAM_IDLE_TIMEOUT_MS
+    : input.streamIdleTimeoutMs
+  if (!Number.isSafeInteger(streamIdleTimeoutMs) || streamIdleTimeoutMs <= 0 || streamIdleTimeoutMs > MAX_TIMER_DELAY_MS) {
+    bad('bad_stream_idle_timeout')
+  }
 
   // The caller's objects are read once and never bound to a name that the
   // handler closure keeps: only copied values and `privateKey` survive below.
@@ -519,7 +673,15 @@ export async function createSignedRelayBridge(input) {
       return
     }
     const { body } = prepared
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
+    // Idle, not total: re-arm before the upstream attempt, when headers arrive,
+    // and for every chunk. A long answer that keeps emitting bytes must be
+    // allowed to finish instead of being cut off at a fixed total deadline.
+    let idleTimer = null
+    const armIdle = () => {
+      clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => controller.abort(), streamIdleTimeoutMs)
+    }
+    armIdle()
     try {
       // Signed over the exact bytes that are sent, on the fixed upstream path.
       const { headers } = signDeviceRequest({
@@ -538,10 +700,18 @@ export async function createSignedRelayBridge(input) {
         signal: controller.signal,
       })
       const status = upstream.status
+      armIdle()
       if (status < 200 || status >= 300) {
-        // The upstream body may carry the secret: it is discarded, not forwarded.
-        await upstream.body?.cancel().catch(() => {})
-        send(res, status, FAILURE_BODY)
+        // Surface a redacted, bounded reason (banned / device gate / login)
+        // while preserving the upstream status for the harness's classifier.
+        // An error body gets a short independent deadline; it must not hold the
+        // response open for the full stream-idle window.
+        clearTimeout(idleTimer)
+        idleTimer = setTimeout(() => controller.abort(), Math.min(ERROR_BODY_READ_TIMEOUT_MS, streamIdleTimeoutMs))
+        const bodyText = await readUpstreamErrorBody(upstream)
+        const requestIdHeader = upstream.headers.get('x-request-id') ?? upstream.headers.get('x-new-api-request-id')
+        const message = describeUpstreamError(status, bodyText, upstream.headers.get('x-croli-device-auth'), requestIdHeader)
+        send(res, status, JSON.stringify({ error: { message } }))
         return
       }
       if (res.destroyed) {
@@ -571,6 +741,7 @@ export async function createSignedRelayBridge(input) {
       let tail = ''
       let failed = false
       for await (const chunk of upstream.body) {
+        armIdle()
         if (res.destroyed) break
         if (sentinel !== null && !reported && !failed) {
           // `upstream.body` yields Uint8Array, whose `toString` ignores the
@@ -596,7 +767,7 @@ export async function createSignedRelayBridge(input) {
       if (!res.headersSent) send(res, 502, FAILURE_BODY)
       else if (!res.writableEnded) res.end()
     } finally {
-      clearTimeout(timer)
+      clearTimeout(idleTimer)
       res.removeListener('close', onClose)
       active.delete(controller)
     }

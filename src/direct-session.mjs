@@ -73,6 +73,7 @@ export class DirectSession {
   #dataDir
   #fetch
   #maxTokensBudget
+  #streamIdleTimeoutMs
   #store
   #now
   #onTurnComplete = null
@@ -85,7 +86,7 @@ export class DirectSession {
   #cache = { pool: null, accessToken: null, at: 0, loading: null }
 
   /**
-   * @param {{ dataDir: string, fetch?: Function, maxTokensBudget?: number,
+   * @param {{ dataDir: string, fetch?: Function, maxTokensBudget?: number, streamIdleTimeoutMs?: number,
    *   store?: object, now?: () => number }} options
    */
   constructor(options) {
@@ -94,6 +95,9 @@ export class DirectSession {
     if (typeof transport !== 'function') fail('bad_options')
     const budget = options.maxTokensBudget ?? 131_072
     if (!Number.isInteger(budget) || budget <= 0) fail('bad_options')
+    const streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? 120_000
+    if (!Number.isSafeInteger(streamIdleTimeoutMs) || streamIdleTimeoutMs <= 0
+      || streamIdleTimeoutMs > 2_147_483_647) fail('bad_options')
     const now = options.now ?? Date.now
     if (typeof now !== 'function') fail('bad_options')
     // Optional: told once per successfully finished model request. Held as a
@@ -103,6 +107,7 @@ export class DirectSession {
     this.#dataDir = options.dataDir
     this.#fetch = transport
     this.#maxTokensBudget = budget
+    this.#streamIdleTimeoutMs = streamIdleTimeoutMs
     this.#now = now
     this.#onTurnComplete = options.onTurnComplete ?? null
     this.#store = options.store ?? new PrivateSessionStore({ dataDir: options.dataDir, fetch: transport, now })
@@ -232,6 +237,7 @@ export class DirectSession {
         key,
         pool,
         maxTokensBudget: this.#maxTokensBudget,
+        streamIdleTimeoutMs: this.#streamIdleTimeoutMs,
         fetch: this.#fetch,
         // Every chat start re-checks the session and the pool behind this bridge.
         resolvePool: signal => this.#resolvePool(signal),

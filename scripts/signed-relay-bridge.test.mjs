@@ -396,7 +396,7 @@ test('refuses an unknown model without any upstream call, and keeps tools intact
   }
 })
 
-test('a 401 is passed through once with no retry and no upstream body', async () => {
+test('a 401 is passed through once with a safe sign-in hint and no unknown body', async () => {
   const { fetch, calls } = sseTransport(401)
   const bridge = await createSignedRelayBridge({
     key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
@@ -405,9 +405,11 @@ test('a 401 is passed through once with no retry and no upstream body', async ()
     const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
     assert.equal(response.status, 401, 'the upstream status is mirrored')
     const text = await response.text()
+    const payload = JSON.parse(text)
     assert.equal(calls.length, 1, 'no retry')
-    // The fixed failure text, never the upstream body.
-    assert.ok(text.includes('Croli model request failed'))
+    assert.match(payload.error.message, /Croli 登录或网关凭据失效（HTTP 401/)
+    assert.match(payload.error.message, /检查插件的认证状态/)
+    // A bare string error is not a structured message: never echo it.
     assert.ok(!text.includes('secret-body'))
     assert.ok(!text.includes(POOL_KEY))
   } finally {
@@ -416,6 +418,251 @@ test('a 401 is passed through once with no retry and no upstream body', async ()
 
   // After close the old address refuses: the listener is gone.
   await assert.rejects(post(bridge.endpoint, bridge.apiKey, BASE_BODY))
+})
+
+test('a banned 403 surfaces the account ban and its upstream request id', async () => {
+  const upstream = JSON.stringify({
+    error: {
+      code: '',
+      message: 'User has been banned (request id: 202612180130267647480168268d9d6Jl7l2AFr)',
+      type: 'new_api_error',
+    },
+  })
+  let calls = 0
+  const fetch = async () => {
+    calls += 1
+    return new Response(upstream, { status: 403, headers: { 'content-type': 'application/json' } })
+  }
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    assert.equal(response.status, 403)
+    const payload = await response.json()
+    assert.match(payload.error.message, /Croli 账号已被封禁/)
+    assert.match(payload.error.message, /User has been banned/)
+    assert.match(payload.error.message, /202612180130267647480168268d9d6Jl7l2AFr/)
+    assert.match(payload.error.message, /联系 Croli 官方处理/)
+    assert.equal(calls, 1, 'the surfaced reason does not cause a retry')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a device gate 403 surfaces x-croli-device-auth and does not call it a ban', async () => {
+  const upstream = JSON.stringify({
+    error: {
+      code: 'access_denied',
+      message: '当前设备无法使用 Croli 免费模型，请重启 Croli 后重试；如仍失败，请在设置的“我的设备”中检查本机状态。'
+        + 'This device cannot use Croli free models. (request id: req-device-1)',
+      type: 'new_api_error',
+    },
+  })
+  const fetch = async () => new Response(upstream, {
+    status: 403,
+    headers: { 'content-type': 'application/json', 'x-croli-device-auth': 'device_not_bound' },
+  })
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    assert.equal(response.status, 403)
+    const payload = await response.json()
+    assert.match(payload.error.message, /x-croli-device-auth: device_not_bound/)
+    assert.match(payload.error.message, /设备未绑定/)
+    assert.match(payload.error.message, /重启 Croli 官方客户端/)
+    assert.ok(!payload.error.message.includes('账号已被封禁'), 'a device gate is not misreported as a ban')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a structured 401 shows the upstream sign-in reason', async () => {
+  const upstream = JSON.stringify({
+    error: {
+      code: '',
+      message: 'Invalid token (request id: req-auth-1)',
+      type: 'new_api_error',
+    },
+  })
+  const fetch = async () => new Response(upstream, {
+    status: 401, headers: { 'content-type': 'application/json' },
+  })
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    assert.equal(response.status, 401)
+    const payload = await response.json()
+    assert.match(payload.error.message, /Croli 登录或网关凭据失效（HTTP 401/)
+    assert.match(payload.error.message, /Invalid token/)
+    assert.match(payload.error.message, /req-auth-1/)
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('an upstream message and embedded credentials are never echoed', async () => {
+  const upstream = JSON.stringify({
+    error: {
+      message: 'Upstream rejected csk_abcdef0123456789 Bearer top-secret-token-123 '
+        + 'sk-abcdef1234567890 user@example.com '
+        + 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNDU2 '
+        + 'phone 13800138000 138-0013-8000 138 0013 8000 +8613800138000 '
+        + 'Authorization: Basic dXNlcjpwYXNz api_key=opaque-secret-123 token=abc123secret '
+        + 'https://example.test/cb?token=url-secret-456 '
+        + 'password="my secret value"; password: hunter two; '
+        + 'Authorization: ApiKey secret-abcdef-123 (request id: req-safe-1)',
+    },
+  })
+  const fetch = async () => new Response(upstream, {
+    status: 403, headers: { 'content-type': 'application/json' },
+  })
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    const text = await response.text()
+    for (const secret of [
+      'csk_abcdef0123456789', 'top-secret-token-123', 'sk-abcdef1234567890',
+      'user@example.com', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNDU2',
+      '13800138000', '138-0013-8000', '138 0013 8000', '+8613800138000',
+      'dXNlcjpwYXNz', 'opaque-secret-123', 'abc123secret', 'url-secret-456',
+      'my secret value', 'hunter two', 'secret-abcdef-123',
+    ]) {
+      assert.ok(!text.includes(secret), `the upstream error must not echo ${secret}`)
+    }
+    assert.ok(!text.includes('Upstream rejected'), 'no arbitrary upstream prose is echoed')
+    assert.match(text, /Croli 上游请求失败（HTTP 403，request id: req-safe-1）/)
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('x-croli-device-auth values are sanitized and only classify 401/403', async () => {
+  let current = null
+  const fetch = async () => current()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    for (const badHeader of ['csk_abcdef1234567890', 'opaqueSecretAbc123']) {
+      current = () => new Response(JSON.stringify({ error: { code: 'access_denied', message: 'access denied' } }), {
+        status: 403,
+        headers: { 'content-type': 'application/json', 'x-croli-device-auth': badHeader },
+      })
+      const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+      const payload = await response.json()
+      assert.equal(response.status, 403)
+      assert.match(payload.error.message, /x-croli-device-auth: unrecognized/)
+      assert.ok(!payload.error.message.includes(badHeader), 'an unsafe header value is not echoed')
+    }
+
+    current = () => new Response(JSON.stringify({ error: { message: 'too many requests' } }), {
+      status: 429,
+      headers: { 'content-type': 'application/json', 'x-croli-device-auth': 'device_not_bound' },
+    })
+    let response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    let payload = await response.json()
+    assert.equal(response.status, 429)
+    assert.match(payload.error.message, /Croli 上游限流（HTTP 429）/)
+    assert.ok(!payload.error.message.includes('设备校验失败'), 'a 429 is not mislabeled as a device gate')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('ban classification requires a structured account-ban message', async () => {
+  let current = ''
+  const fetch = async () => new Response(current, {
+    status: 403,
+    headers: { 'content-type': current.startsWith('<') ? 'text/html' : 'application/json' },
+  })
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    for (const upstream of [
+      JSON.stringify({ error: { message: '该 API 密钥已被封禁，请更换密钥' } }),
+      JSON.stringify({ error: { message: '该账号未被封禁；请检查网络连接是否正常' } }),
+      '<html><body>User has been banned</body></html>',
+    ]) {
+      current = upstream
+      const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+      const payload = await response.json()
+      assert.equal(response.status, 403)
+      assert.ok(!payload.error.message.includes('账号已被封禁'), `not an account ban: ${payload.error.message}`)
+    }
+
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a label-like prefix does not hide a ban and raw 401 prose is not echoed', async () => {
+  let current = null
+  const fetch = async () => current()
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] }, fetch,
+  })
+  try {
+    current = () => new Response(JSON.stringify({
+      error: { message: 'Invalid token: User has been banned (request id: req-ban-nested)' },
+    }), { status: 403, headers: { 'content-type': 'application/json' } })
+    let response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    let payload = await response.json()
+    assert.equal(response.status, 403)
+    assert.match(payload.error.message, /Croli 账号已被封禁/)
+    assert.match(payload.error.message, /req-ban-nested/)
+
+    current = () => new Response(JSON.stringify({
+      error: { message: 'token: expired, please sign in again' },
+    }), { status: 401, headers: { 'content-type': 'application/json' } })
+    response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    payload = await response.json()
+    assert.equal(response.status, 401)
+    assert.match(payload.error.message, /Croli 登录或网关凭据失效（HTTP 401/)
+    assert.ok(!payload.error.message.includes('token: expired'))
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a stalled error body gets a short read deadline and still reports its status', { timeout: 6000 }, async () => {
+  let aborted = false
+  const fetch = async (_url, init) => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"error":{"message":"User has been banned'))
+        init.signal.addEventListener('abort', () => {
+          aborted = true
+          try { controller.error(new Error('aborted')) } catch { /* already closed */ }
+        }, { once: true })
+      },
+    })
+    return new Response(stream, { status: 403, headers: { 'content-type': 'application/json' } })
+  }
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+    fetch, streamIdleTimeoutMs: 30_000,
+  })
+  try {
+    const started = Date.now()
+    const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    const payload = await response.json()
+    const elapsed = Date.now() - started
+    assert.equal(response.status, 403)
+    assert.ok(elapsed >= 1500 && elapsed < 4000, `the error-body deadline should be about 2s, got ${elapsed}ms`)
+    assert.match(payload.error.message, /Croli 上游请求失败（HTTP 403）/)
+    assert.ok(!payload.error.message.includes('账号已被封禁'), 'a truncated error body is not classified')
+    assert.equal(aborted, true, 'the upstream request is aborted at the error-body deadline')
+  } finally {
+    await bridge.close()
+  }
 })
 
 // ── the local request-body cap ──────────────────────────────────────────────
@@ -868,6 +1115,71 @@ test('the observer is told which model answered', async () => {
     await post(bridge.endpoint, bridge.apiKey, BASE_BODY).then(r => r.text())
     await new Promise(done => setTimeout(done, 50))
     assert.deepEqual(models, [PLAIN_MODEL], 'the model the request addressed is forwarded')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a long stream that keeps yielding chunks is not cut off by the idle timeout', { timeout: 2000 }, async () => {
+  // The bridge used to arm one 120 s timer for the whole request and abort even
+  // while chunks kept arriving. A reasoning answer that streams for longer than
+  // the idle budget must still reach its completion sentinel.
+  const chunks = 8
+  const chunkDelayMs = 50
+  const fetch = async () => {
+    const stream = new ReadableStream({
+      async start(controller) {
+        for (let i = 0; i < chunks; i += 1) {
+          controller.enqueue(new TextEncoder().encode(`data: {"choices":[{"delta":{"content":"${i}"}}]}\n\n`))
+          await new Promise(resolve => setTimeout(resolve, chunkDelayMs))
+        }
+        controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'))
+        controller.close()
+      },
+    })
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+    fetch, streamIdleTimeoutMs: 150,
+  })
+  try {
+    const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    assert.equal(response.status, 200)
+    const text = await response.text()
+    assert.ok(text.includes('"content":"7"'), 'the last streamed chunk reaches the client')
+    assert.ok(text.includes('[DONE]'), 'the completion sentinel reaches the client')
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('a silent stream is aborted after the idle timeout', { timeout: 2000 }, async () => {
+  let upstreamAborted = false
+  const fetch = async (_url, init) => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"before"}}]}\n\n'))
+        init.signal.addEventListener('abort', () => {
+          upstreamAborted = true
+          try { controller.error(new Error('bridge aborted')) } catch { /* already closed */ }
+        }, { once: true })
+      },
+    })
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  const bridge = await createSignedRelayBridge({
+    key: privateKey, pool: { endpoint: POOL_ENDPOINT, apiKey: POOL_KEY, models: [PLAIN_MODEL] },
+    fetch, streamIdleTimeoutMs: 80,
+  })
+  try {
+    const started = Date.now()
+    const response = await post(bridge.endpoint, bridge.apiKey, BASE_BODY)
+    assert.equal(response.status, 200)
+    const text = await response.text()
+    assert.ok(text.includes('"content":"before"'), 'bytes already received were forwarded')
+    assert.ok(Date.now() - started < 1500, 'the request is not left hanging')
+    assert.equal(upstreamAborted, true, 'the bridge aborts the upstream request')
   } finally {
     await bridge.close()
   }

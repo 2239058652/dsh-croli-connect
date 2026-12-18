@@ -3,7 +3,7 @@
 把 Croli 的模型服务接进 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的私有 DSH 插件：
 纯 JavaScript 实现浏览器授权、设备签名、服务池查询和会话续期，**不启动、不依赖、也不打包任何 Croli 原生程序**。
 
-> 状态（2026-11-29）：纯 JS 版本已真实完成浏览器 PKCE 首次登录、私有令牌轮换保存、服务池查询与生成，并通过正式 `PrivateSessionStore`、`DirectSession` 与生产适配器验收。启动时自动恢复已保存登录并重建模型池（重启实测有效）。图片输入已用 `DeepSeek-V4.1-Flash` 真实请求验证通过（HTTP 200，模型正确识别测试图颜色）。`grok-4.6` 因上游无可用渠道（`503 No available channel`）已从目录中剔除，不再展示。完整本地回归 252/252 通过。自然到期后的长期无人值守运行仍未实测。
+> 状态（2026-11-29）：纯 JS 版本已真实完成浏览器 PKCE 首次登录、私有令牌轮换保存、服务池查询与生成，并通过正式 `PrivateSessionStore`、`DirectSession` 与生产适配器验收。启动时自动恢复已保存登录并重建模型池（重启实测有效）。图片输入已用 `DeepSeek-V4.1-Flash` 真实请求验证通过（HTTP 200，模型正确识别测试图颜色）。`grok-4.6` 因上游无可用渠道（`503 No available channel`）已从目录中剔除，不再展示。完整本地回归 262/262 通过。自然到期后的长期无人值守运行仍未实测。
 
 ## 它做什么
 
@@ -170,7 +170,7 @@ Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.cr
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `dataDir` | `$DSH_HOME/croli-connect/data` | 登录、设备与锁文件所在目录 |
-| `streamIdleTimeoutMs` | `120000` | 一次模型流的最长空闲 |
+| `streamIdleTimeoutMs` | `120000` | 一次模型流允许的最长空闲；持续有输出的长回答不会被总时长截断（签名桥与适配器共用） |
 | `contextWindowBudget` | `1048576` | 上下文容量元数据（1M），用于窗口展示与压缩判断；**不构成请求上限** |
 | `maxTokensBudget` | `131072` | 无实测数据的模型的输出上限（128K）；有实测值的模型按各自上限，见下表 |
 | `restoreOnStart` | `true` | 启动时用已保存登录自动重建模型池；首次运行或回归测试可设 `false` |
@@ -232,9 +232,21 @@ Web 池的 `sk` 只在签名桥内存中使用，配合设备签名发往 `ds.cr
 - 每次取模型池和每次聊天前都会读 `auth.json`；**剩余有效期不足 5 分钟时**在锁内续期一次，成功后原子保存新令牌对。
 - 服务池结果缓存 **5 分钟**；并发请求共享同一次查询，不会各自打一遍。
 - **失效关闭**：续期用 `auth-session.lock`（`wx` 独占，持有者不会被抢）；结果不确定时留下 `auth-session.pending` 标记，之后的续期直接拒绝（`refresh_unconfirmed`），不会拿可能已被轮换的旧 refresh token 重放。
-- 聊天请求**从不重试**；会话确实不可用时返回固定错误码，不返回上游正文。
+- 插件自身**从不重试**聊天请求；会话确实不可用或上游拒绝时，错误会带 HTTP 状态和分类后的固定原因（见下节），不回显上游正文。
 
 **续期证据分开记录**：正式 `PrivateSessionStore` 已用真实会话强制续期一次，成功轮换并保存访问/刷新令牌，随后同一套纯 JS 模块完成模型生成与重建；到期前自动触发由假时钟本地用例覆盖。自然等待至到期后的长期无人值守运行仍未实测。
+
+## 上游错误显示
+
+非 2xx 时，签名桥保留上游 HTTP 状态，并返回**分类后的固定说明**，不再统一显示 `Croli model request failed`；上游消息原文不会进入错误文本：
+
+- `403` + 结构化 `User has been banned`：明确显示账号已被封禁，并保留 request id；
+- `403` + `x-croli-device-auth`：显示设备校验失败代码（如 `device_not_bound`）与处理建议；
+- `403` + 设备专属文案（当前设备无法使用免费模型 / 客户端版本门槛）：显示本机设备或客户端被拒；只有泛化的 `access_denied` 不当作设备门槛；
+- `401`：显示登录或网关凭据失效，识别到 `Invalid token` 时一并标明；
+- `429` / `5xx` / 其他状态：显示对应 HTTP 状态。
+
+错误正文最多读取 16 KiB，并有不拖满空闲窗口的 2 秒读取上限；只解析结构化 JSON 字段用于分类，以及提取形如 `request id: ...` 或 `request_id` 的受限标识。**所有响应只输出固定文案 + 分类代码 + request id**，不输出任意上游原文，因此 `csk_*`、Bearer、JWT、邮箱、手机号等不会经由错误路径回显。`x-croli-device-auth` 只接受已知机器码白名单，其余显示为 `unrecognized`；HTML、纯文本或无法识别的响应不参与封禁判断，只显示状态分类。
 
 ## 模型可用性
 
@@ -297,7 +309,7 @@ node scripts/provider-stream.test.mjs        # 13 项
 node scripts/device-signing.test.mjs         # 10 项
 node scripts/device-registration.test.mjs    #  4 项
 node scripts/native-relay-client.test.mjs    #  4 项
-node scripts/signed-relay-bridge.test.mjs    # 32 项
+node scripts/signed-relay-bridge.test.mjs    # 42 项
 node scripts/direct-session.test.mjs         #  6 项
 node scripts/private-session-store.test.mjs  #  8 项
 node scripts/device-login.test.mjs           #  6 项
@@ -308,7 +320,7 @@ node scripts/account-cache.test.mjs          # 10 项
 node scripts/client-account-view.test.mjs    # 16 项
 ```
 
-合计 **252 项**（直接依次运行上列 17 个文件，全 pass；受限沙箱不要使用包管理器包装测试），全部本地 fixture：只用假凭据、临时目录和自建回环 HTTP/SSE 服务，无外网、不启动真实 Croli、不碰真实账号。`device-login.test.mjs` 的 6 项仍保留，用途是给 `userinfo` 等共享逻辑做委托验证——设备码的 `startLogin` 目前不从 Host 调用，不是现行登录方式。
+合计 **262 项**（直接依次运行上列 17 个文件，全 pass；受限沙箱不要使用包管理器包装测试），全部本地 fixture：只用假凭据、临时目录和自建回环 HTTP/SSE 服务，无外网、不启动真实 Croli、不碰真实账号。`device-login.test.mjs` 的 6 项仍保留，用途是给 `userinfo` 等共享逻辑做委托验证——设备码的 `startLogin` 目前不从 Host 调用，不是现行登录方式。
 
 `client-account-view.test.mjs` 从 `client/index.js` 源码里取函数求值，测的是浏览器实际运行的那份代码，不是复制品。切换账号相关的用例覆盖：退出登录的顺序（先撤授权 → 再撤模型 → 删会话）、删除失败时不谎报已退出登录、`auth-session.pending` 一并清除、被拒的设备重置不误撤正在用的模型、重置后能重新注册且 `deviceId` 确实变了、以及两个动作在 loopback / 方法 / 跨站三方面的拒绝。
 
@@ -332,6 +344,7 @@ Node 的 `node --test` 聚合模式在本机沙箱下可能需要 `--test-isolat
 - 模型可用性过滤：`grok-4.6` 不出现在目录里；整条资源全是不可用模型时不产生空路由。
 - 按模型输出上限：`DeepSeek-V4.1-Flash` 取 384000，其余取 128000，无实测值的模型回落到配置预算。
 - 请求体上限：超限的 body 返回 **400**（不是 413）且在错误里报出实际字节数与上限、明确说「不是模型上下文限制」；2 MiB 的会话能正常转发（旧上限下会失败）；1 MiB 满尺寸图片的 base64（1,398,104 字符）能被接受而不是被请求体上限误拒。`MAX_BODY` / `MAX_IMAGE_PART` 已导出，测试直接 `import` 断言数值，不再正则解析源码——旧写法在 `8_388_608`、`8 << 20` 这类等价拼法下会把值读成 `8`，换成这些写法测试就会误报。
+- 上游错误显示：`403 User has been banned` 会显示封禁与 request id；`x-croli-device-auth: device_not_bound` 会显示设备未绑定；结构化 `401 Invalid token` 会显示登录失效。只输出固定分类与受限 request id，不输出任意上游原文；已知凭据、手机号等无论以何种格式出现在上游消息中，都不会经错误路径回显。
 - 对话完成观测：只有成功的响应才上报一次（失败、流截断、客户端在完成前断开、桥已关闭都不上报）；并发 3 个请求各上报一次；model 名称一路传到事件元数据——这些都逐个断言。**2026-12-16 修复**：客户端（OpenAI SDK）在解析到 `data: [DONE]` 时立刻结束流并取消响应体，DSH 适配器随后在 `finally` 里 abort，于是回环连接在桥读上游 EOF 之前就被销毁，原先「复制循环结束后 `!res.destroyed` 才上报」几乎每个真实回合都不成立。现在改为在转发出协议终止事件（Chat Completions `[DONE]`、Messages `message_stop`、Responses `response.completed`/`done`/`incomplete`）时就上报，无终止事件的网关仍走原来的 EOF 兜底；跨读边界与「终止事件后同块还有长载荷」都能识别（匹配整个窗口再截尾）；同一流里先出现错误事件（`event: error` 或以 `"error"` 开头的 data 对象）则不上报，避免把失败的回合记成完成。
 - 图片字节预算（DSH 0.3.0 升级后报 `INVALID_ATTACHMENT_REF: Image request maxImageBytes must be a positive integer.`）：手工构造的 profile 必须提供已解析字段 `requestImageBudgetCount` 与 `maxImageBytes`，缺前者会让 `resolveImageRequestBudget` 除以 `undefined` 得到 `NaN`；补上后每张图硬上限 768 KiB 原始字节（1 MiB base64 份额），与原聚合上限下的实际效果一致。回归用例直接驱动已安装的 `PiAiAdapter.imageRequestTarget`：修好的 profile 得到 `786432`，删掉 `requestImageBudgetCount` 的旧形状得到 `NaN`。
 - 令牌轮换不改 eventId：两次上报之间换一个 access token，id 必须相同；并把旧实现（拿令牌做哈希）反向验证过，退回它会立刻失败 2 项。

@@ -359,6 +359,9 @@ export function apply(ctx, config = {}) {
     // the model id. Anything smaller here would silently strangle a model whose
     // measured output exceeds the global default (DeepSeek).
     maxTokensBudget: Math.max(settings.budgets.maxTokens, ...Object.values(MODEL_OUTPUT_LIMITS), 0),
+    // The bridge and the adapter share one idle budget: long answers may run
+    // longer than it as long as the stream keeps sending data.
+    streamIdleTimeoutMs: settings.streamIdleTimeoutMs,
     // Passed through so the event metadata can name the model the turn used.
     onTurnComplete: model => conversationReporter?.(model),
   })
