@@ -27,6 +27,9 @@
     "test:host": "node scripts/host.test.mjs"
   },
   "license": "UNLICENSED",
+  "engines": {
+    "dsh": "^0.4.0-rc.1"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
